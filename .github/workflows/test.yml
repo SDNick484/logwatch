@@ -1,0 +1,35 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e '.[dev]'
+      - run: pytest -q
+
+  # The deployment target is Alpine, where /bin/sh is busybox ash, not dash.
+  alpine:
+    name: pytest (Alpine, busybox sh)
+    runs-on: ubuntu-latest
+    container: python:3.14-alpine
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -e '.[dev]'
+      - run: pytest -q

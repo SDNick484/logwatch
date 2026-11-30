@@ -59,8 +59,8 @@ fi
 say "Python"
 command -v python3 >/dev/null 2>&1 || run apk add --no-cache python3
 if command -v python3 >/dev/null 2>&1; then
-	if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
-		echo "install.sh: Python 3.11 or newer is required, found $(python3 --version 2>&1)" >&2
+	if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
+		echo "install.sh: Python 3.12 or newer is required, found $(python3 --version 2>&1)" >&2
 		exit 1
 	fi
 	note "$(python3 --version 2>&1) is new enough"
