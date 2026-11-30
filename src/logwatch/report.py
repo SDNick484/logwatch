@@ -7,6 +7,7 @@ from datetime import datetime
 from .cluster import Cluster
 from .events import SEVERITY_ORDER, Finding
 from .llm import Classification
+from .unwatched import UPDATE_HINT, Unwatched
 
 SUSPICIOUS_RULE = "instruction-like-text"
 QUIET_LINE = "Nothing notable in the last 24 hours."
@@ -77,12 +78,25 @@ def summarize(
     return top, line
 
 
+def _unwatched_section(u: Unwatched) -> list[str]:
+    out = ["## Not watched yet", ""]
+    for svc in u.services:
+        logs = ", ".join(_code(lf.path, 120) for lf in svc.logs) or "no log file found"
+        out.append(f"- service {_code(svc.name, 80)} ({logs})")
+    for lf in u.logs:
+        out.append(f"- log {_code(lf.path, 120)} next to source {_code(lf.source, 80)}")
+    out += ["", f"To add them, run `{UPDATE_HINT}` as root. It asks before each change.", ""]
+    return out
+
+
 def render_digest(
     findings: list[Finding],
     clusters: list[Cluster],
     classifications: list[Classification] | None,
     now: datetime,
+    unwatched: Unwatched | None = None,
 ) -> str:
+    extra = _unwatched_section(unwatched) if unwatched else []
     merged = _merge(findings)
     by_id = {c.cluster_id: c for c in classifications or []}
     flagged_clusters = [c for c in clusters if c.id in by_id and by_id[c.id].suspicious_content]
@@ -98,6 +112,8 @@ def render_digest(
         if rest:
             n, lines = len(rest), sum(c.count for c in rest)
             out += ["", f"{n} benign cluster{'s' if n != 1 else ''} ({lines} lines) were seen and classified as routine."]
+        if extra:
+            out += [""] + extra
         return "\n".join(out) + "\n"
 
     out += [summarize(findings, clusters, classifications)[1], ""]
@@ -144,4 +160,4 @@ def render_digest(
                 )
         out.append("")
 
-    return "\n".join(out)
+    return "\n".join(out + extra)

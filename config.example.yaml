@@ -39,3 +39,8 @@ sources:
     logs:
       - path: /var/log/logwatch/error.log
         format: plain
+
+# Running services and log files that `update-sources.sh` should stop offering.
+# not_watched:
+#   - ha-deploy
+#   - /var/log/some-app/debug.log

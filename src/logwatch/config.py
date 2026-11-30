@@ -68,6 +68,7 @@ class Config:
     digest_time: str = "07:00"
     restart_threshold: int = 3
     restart_window_s: int = 600
+    not_watched: tuple[str, ...] = ()  # services and log paths update-sources.sh should stop offering
 
 
 def _need(d: dict, key: str, where: str) -> Any:
@@ -164,6 +165,14 @@ def load_config(path: Path) -> Config:
         if not isinstance(data["digest_time"], str) or not _TIME_RE.match(data["digest_time"]):
             raise ConfigError("digest_time must be a quoted HH:MM string")
         opts["digest_time"] = data["digest_time"]
+
+    raw_ignored = data.get("not_watched") or []
+    if not isinstance(raw_ignored, list):
+        raise ConfigError("not_watched must be a list of service names and absolute log paths")
+    for item in raw_ignored:
+        if not isinstance(item, str) or not (item.startswith("/") or _NAME_RE.match(item)):
+            raise ConfigError(f"not_watched: {item!r} must be a service name or an absolute log path")
+    opts["not_watched"] = tuple(raw_ignored)
 
     return Config(
         sources=sources,

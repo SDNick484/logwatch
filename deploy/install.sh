@@ -8,7 +8,8 @@ set -eu
 
 DRY_RUN=0
 GRANT=0
-SRC=$(cd "$(dirname "$0")/.." && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
+SRC=$(cd "$HERE/.." && pwd)
 PREFIX=/opt/logwatch
 VENV=$PREFIX/venv
 ETC=/etc/logwatch
@@ -109,14 +110,7 @@ if [ "$DRY_RUN" -eq 1 ] && [ ! -x "$LW" ]; then
 		note "would list the log files logwatch cannot read; --grant-log-access would fix them"
 	fi
 else
-	# Try the real operation. busybox `test -r` / `test -x` only look at mode bits and
-	# ignore ACLs, so they report "no" for access that an ACL grants.
-	can() {
-		case "$1" in
-			r) su logwatch -s /bin/sh -c ': <"$1"' sh "$2" 2>/dev/null ;;
-			x) su logwatch -s /bin/sh -c 'cd "$1"' sh "$2" 2>/dev/null ;;
-		esac
-	}
+	. "$HERE/log-access.sh"
 	list=$(mktemp)
 	"$LW" list-logs "$ETC/config.yaml" >"$list" 2>/dev/null || note "could not read $ETC/config.yaml yet"
 	blocked=0
@@ -127,14 +121,7 @@ else
 		elif can r "$f"; then
 			:
 		elif [ "$GRANT" -eq 1 ]; then
-			command -v setfacl >/dev/null 2>&1 || run apk add --no-cache acl
-			# The file needs read; each directory above it needs traverse (x), nothing more.
-			d=$(dirname "$f")
-			while [ "$d" != "/" ]; do
-				can x "$d" || run setfacl -m u:logwatch:x "$d" || note "setfacl failed on $d"
-				d=$(dirname "$d")
-			done
-			run setfacl -m u:logwatch:r "$f" || note "setfacl failed on $f"
+			grant_read "$f"
 			if [ "$DRY_RUN" -eq 0 ] && ! can r "$f"; then
 				blocked=1
 				note "STILL not readable by logwatch: $f"

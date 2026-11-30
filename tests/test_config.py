@@ -86,3 +86,15 @@ def test_not_a_mapping_is_config_error(tmp_path):
     p.write_text("- just\n- a list\n")
     with pytest.raises(ConfigError):
         load_config(p)
+
+
+def test_not_watched_accepts_names_and_absolute_paths(tmp_path):
+    p = _write(tmp_path, lambda d: d.update(not_watched=["ha-deploy", "/var/log/x.log"]))
+    assert load_config(p).not_watched == ("ha-deploy", "/var/log/x.log")
+    assert load_config(EXAMPLE).not_watched == ()
+
+
+@pytest.mark.parametrize("bad", ["ha-deploy", ["relative/path.log"], ["bad name"], [3]])
+def test_not_watched_rejects_bad_entries(tmp_path, bad):
+    with pytest.raises(ConfigError, match="not_watched"):
+        load_config(_write(tmp_path, lambda d: d.update(not_watched=bad)))
