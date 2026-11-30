@@ -238,3 +238,86 @@ def test_failing_scan_does_not_cost_the_digest(tmp_path):
 
     text = digest_cycle(config, state, None, NOW, scan=boom).read_text()
     assert "Not watched yet" not in text and titles(state) == ["Daily digest"]
+
+
+# -- usage, cluster history, and the investigator wiring --------------------------------
+
+from dataclasses import replace  # noqa: E402
+
+from logwatch.config import InvestigatorConfig  # noqa: E402
+from logwatch.llm import AnthropicClient, AnthropicToolClient  # noqa: E402
+from logwatch.runner import build_runtime  # noqa: E402
+
+
+def test_tier2_usage_rows_and_digest_line(tmp_path):
+    config, state = setup(tmp_path, "app")
+    write(tmp_path, "app", "/odd/endpoint", 200, 3)
+    collect_cycle(config, state, RULES, NOW)
+
+    def handler(request):
+        user = json.loads(request.content)["messages"][0]["content"]
+        cid = json.loads(user.split("<log_data>")[1].split("</log_data>")[0])[0]["id"]
+        text = json.dumps([{"cluster_id": cid, "category": "benign", "severity": "low", "summary": "s", "suspicious_content": False}])
+        return httpx.Response(200, json={"content": [{"type": "text", "text": text}],
+                                         "usage": {"input_tokens": 700, "output_tokens": 40, "cache_read_input_tokens": 0}})
+
+    client = AnthropicClient("https://llm.example", "k", "claude-haiku-5-5", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    text = digest_cycle(config, state, client, NOW).read_text()
+    assert state.usage_summary(NOW - timedelta(hours=1)) == {"classify": (1, 700, 40)}
+    (audit,) = list((tmp_path / "state" / "audit").iterdir())
+    assert state._db.execute("SELECT audit, model FROM usage").fetchall() == [(audit.name, "m")]
+    assert "Model use since the last digest: classify 1 call, 700 tokens in, 40 out." in text
+
+
+def test_digest_records_cluster_history(tmp_path):
+    config, state = setup(tmp_path, "app")
+    write(tmp_path, "app", "/odd/endpoint", 200, 3)
+    collect_cycle(config, state, RULES, NOW)
+
+    def answer(user):
+        cid = json.loads(user.split("<log_data>")[1].split("</log_data>")[0])[0]["id"]
+        return json.dumps([{"cluster_id": cid, "category": "security", "severity": "medium", "summary": "s", "suspicious_content": False}])
+
+    digest_cycle(config, state, FakeLLM(answer), NOW)
+    (row,) = state._db.execute("SELECT day, source, count, category, severity, suspicious FROM cluster_history").fetchall()
+    assert row == ("2026-01-01", "app", 3, "security", "medium", 0)
+
+
+def test_digest_prunes_old_rows(tmp_path):
+    config, state = setup(tmp_path, "app")
+    state.add_usage(NOW - timedelta(days=91), "classify", "m", {"input_tokens": 1}, "x")
+    state.add_cluster_history("2025-11-01", [("c00000001", "app", "t", 1, None, None, None)])
+    state.request_investigation("tier1:app", "tier1", "app", "t", {}, NOW - timedelta(days=31), 60, status="skipped:stale")
+    digest_cycle(config, state, None, NOW)
+    for table in ("usage", "cluster_history", "investigations"):
+        assert state._db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def _inv_config(tmp_path):
+    from logwatch.config import load_config
+
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent
+    data = yaml.safe_load((root / "config.example.yaml").read_text())
+    data["rules_path"] = str(root / "rules" / "default.yaml")
+    data["investigator"] = {"enabled": True, "base_url": "https://llm.example", "api_key_env": "LOGWATCH_INVESTIGATOR_API_KEY"}
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(data))
+    return load_config(p)
+
+
+def test_runtime_without_investigator_key_prints_one_line(tmp_path, capsys):
+    rt = build_runtime(_inv_config(tmp_path), env={"LOGWATCH_HA_TOKEN": "t"})
+    assert rt.investigator is not None and rt.investigator.client is None
+    assert capsys.readouterr().err.count("LOGWATCH_INVESTIGATOR_API_KEY is not set") == 1
+
+
+def test_runtime_with_investigator_key(tmp_path):
+    rt = build_runtime(_inv_config(tmp_path), env={"LOGWATCH_HA_TOKEN": "t", "LOGWATCH_INVESTIGATOR_API_KEY": "k2"})
+    assert isinstance(rt.investigator.client, AnthropicToolClient) and rt.investigator.probe is rt.probe
+
+
+def test_runtime_investigator_absent(tmp_path):
+    config = replace(_inv_config(tmp_path), investigator=None)
+    assert build_runtime(config, env={"LOGWATCH_HA_TOKEN": "t"}).investigator is None

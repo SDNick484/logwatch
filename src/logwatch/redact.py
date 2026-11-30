@@ -58,3 +58,24 @@ def residual_secret_scan(text: str) -> str:
 def mask_addresses(text: str) -> str:
     """Hide client addresses. Used only for text sent to the model; rules still see them."""
     return _IPV6.sub("<ip>", _IPV4.sub("<ip>", text))
+
+
+class AddressStandIns:
+    """Per-investigation address stand-ins: each distinct address becomes <ip-1>, <ip-2>, ...
+
+    The model can see that several lines came from one address without seeing it. The
+    mapping lives only in this object, for one investigation: it is never sent, written
+    to the audit file, or stored.
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[str, str] = {}
+
+    def _sub(self, m: re.Match) -> str:
+        addr = m.group(0).lower()
+        if addr not in self._seen:
+            self._seen[addr] = f"<ip-{len(self._seen) + 1}>"
+        return self._seen[addr]
+
+    def __call__(self, text: str) -> str:
+        return _IPV6.sub(self._sub, _IPV4.sub(self._sub, text))

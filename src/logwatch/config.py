@@ -40,6 +40,36 @@ class LLMConfig:
     api_key_env: str
 
 
+EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class InvestigatorConfig:
+    """The optional Phase 2 investigator. Absent from the config means disabled."""
+
+    enabled: bool = False
+    base_url: str = ""
+    model: str = "claude-sonnet-5-5"
+    api_key_env: str = ""
+    effort: str = "medium"  # sent as output_config.effort; empty sends nothing
+    cooldown_s: int = 86400
+    max_per_day: int = 5
+    max_turns: int = 6
+    max_seconds: int = 90
+    max_input_tokens: int = 60000
+    max_output_tokens: int = 8000
+    daily_input_tokens: int = 300000
+    daily_output_tokens: int = 40000
+    max_tool_result_chars: int = 6000
+    context_bytes: int = 1048576
+
+
+_INVESTIGATOR_INTS = (
+    "cooldown_s", "max_per_day", "max_turns", "max_seconds", "max_input_tokens", "max_output_tokens",
+    "daily_input_tokens", "daily_output_tokens", "max_tool_result_chars", "context_bytes",
+)
+
+
 @dataclass(frozen=True)
 class NotifyConfig:
     base_url: str
@@ -69,6 +99,7 @@ class Config:
     restart_threshold: int = 3
     restart_window_s: int = 600
     not_watched: tuple[str, ...] = ()  # services and log paths update-sources.sh should stop offering
+    investigator: InvestigatorConfig | None = None  # None: the block is absent, so disabled
 
 
 def _need(d: dict, key: str, where: str) -> Any:
@@ -116,6 +147,36 @@ def _source(raw: Any, seen: set[str]) -> Source:
     if quiet is not None:
         _pos_int(quiet, f"{where}: quiet_minutes")
     return Source(name=name, service=service, docker=docker, logs=tuple(logs), quiet_minutes=quiet)
+
+
+def _investigator(raw: Any) -> InvestigatorConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("investigator must be a mapping")
+    known = {"enabled", "base_url", "model", "api_key_env", "effort", *_INVESTIGATOR_INTS}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ConfigError(f"investigator: unknown key(s) {', '.join(unknown)}")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("investigator: enabled must be true or false")
+    opts: dict[str, Any] = {"enabled": enabled}
+    for key in _INVESTIGATOR_INTS:
+        if key in raw:
+            opts[key] = _pos_int(raw[key], f"investigator: {key}")
+    if raw.get("model") is not None:
+        opts["model"] = str(raw["model"])
+    effort = raw.get("effort", "medium")
+    effort = "" if effort is None else effort
+    if effort not in EFFORTS:
+        raise ConfigError(f"investigator: effort {effort!r} must be empty or one of {', '.join(EFFORTS[1:])}")
+    opts["effort"] = effort
+    if enabled:
+        opts["base_url"] = str(_need(raw, "base_url", "investigator")).rstrip("/")
+        opts["api_key_env"] = _name(_need(raw, "api_key_env", "investigator"), "api_key_env", "investigator")
+    else:
+        opts["base_url"] = str(raw.get("base_url") or "").rstrip("/")
+        opts["api_key_env"] = str(raw.get("api_key_env") or "")
+    return InvestigatorConfig(**opts)
 
 
 def load_config(path: Path) -> Config:
@@ -173,6 +234,8 @@ def load_config(path: Path) -> Config:
         if not isinstance(item, str) or not (item.startswith("/") or _NAME_RE.match(item)):
             raise ConfigError(f"not_watched: {item!r} must be a service name or an absolute log path")
     opts["not_watched"] = tuple(raw_ignored)
+    if data.get("investigator") is not None:
+        opts["investigator"] = _investigator(data["investigator"])
 
     return Config(
         sources=sources,

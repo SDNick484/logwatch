@@ -1,0 +1,286 @@
+{
+ "about": "A worker that cannot reach its database respawns four times. The investigator reads its log and restart history and writes a note.",
+ "sources": [
+  {
+   "name": "app",
+   "service": "app-svc",
+   "logs": [
+    {
+     "file": "app.log",
+     "format": "plain"
+    }
+   ]
+  },
+  {
+   "name": "proxy",
+   "service": "proxy-svc",
+   "logs": [
+    {
+     "file": "access.log",
+     "format": "combined"
+    }
+   ]
+  }
+ ],
+ "llm": null,
+ "advance_s": 100,
+ "investigator": [
+  {
+   "stop_reason": "tool_use",
+   "usage": {
+    "input_tokens": 2100,
+    "output_tokens": 180,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "content": [
+    {
+     "type": "thinking",
+     "thinking": "",
+     "signature": "fixture-signature-1"
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_01",
+     "name": "log_tail",
+     "input": {
+      "source": "app",
+      "log": 0,
+      "lines": 20
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_02",
+     "name": "restart_history",
+     "input": {
+      "source": "app",
+      "hours": 1
+     }
+    }
+   ]
+  },
+  {
+   "stop_reason": "tool_use",
+   "usage": {
+    "input_tokens": 2100,
+    "output_tokens": 180,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   },
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "toolu_03",
+     "name": "submit_note",
+     "input": {
+      "cause": "The worker exits because it cannot connect to its database at <ip-1>:5432, and the supervisor restarts it each time.",
+      "confidence": "medium",
+      "evidence": [
+       {
+        "call": 1,
+        "quote": "could not connect to database at <ip-1>:5432 (connection refused)"
+       },
+       {
+        "call": 2,
+        "quote": "respawn"
+       }
+      ],
+      "next_step": "Check that the database service is running and accepting connections on port 5432.",
+      "suspicious_content": false
+     }
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      10
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      11
+     ]
+    }
+   },
+   "append": [
+    {
+     "file": "app.log",
+     "repeat": 1,
+     "line": "2026-01-01 12:00:00 ERROR worker exited: could not connect to database at 192.0.2.10:5432 (connection refused)"
+    }
+   ]
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      12
+     ]
+    }
+   },
+   "append": [
+    {
+     "file": "app.log",
+     "repeat": 1,
+     "line": "2026-01-01 12:00:00 ERROR worker exited: could not connect to database at 192.0.2.10:5432 (connection refused)"
+    }
+   ]
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      13
+     ]
+    }
+   },
+   "append": [
+    {
+     "file": "app.log",
+     "repeat": 1,
+     "line": "2026-01-01 12:00:00 ERROR worker exited: could not connect to database at 192.0.2.10:5432 (connection refused)"
+    }
+   ]
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   },
+   "append": [
+    {
+     "file": "app.log",
+     "repeat": 1,
+     "line": "2026-01-01 12:00:00 ERROR worker exited: could not connect to database at 192.0.2.10:5432 (connection refused)"
+    }
+   ]
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  },
+  {
+   "probe": {
+    "services": {
+     "app-svc": [
+      "started",
+      14
+     ]
+    }
+   }
+  }
+ ],
+ "expected": {
+  "alerts": [
+   [
+    "Restart loop: app",
+    "high"
+   ],
+   [
+    "Note: Restart loop: app",
+    "low"
+   ],
+   [
+    "Stable again: app",
+    "low"
+   ]
+  ],
+  "open_alerts": [],
+  "investigations": [
+   [
+    "tier1:app",
+    "done"
+   ]
+  ],
+  "notes_contain": [
+   "Written by a model",
+   "medium confidence",
+   "could not connect to database",
+   "Evidence, call 2"
+  ],
+  "notes_absent": [
+   "treat this note with care"
+  ],
+  "model_absent": [
+   "192.0.2.10"
+  ],
+  "digest_contains": [
+   "## Investigation notes",
+   "`tier1:app`",
+   "Model use since the last digest: investigate 2 calls, 4200 tokens in, 360 out"
+  ]
+ }
+}

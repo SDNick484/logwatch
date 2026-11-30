@@ -97,3 +97,39 @@ def test_unwatched_section_on_a_quiet_day_escapes_names():
     assert "`vigil` (no log file found)" in out
     assert "a'b\\|c.log" in out
     assert render_digest([], [], [], NOW, Unwatched()) == render_digest([], [], [], NOW)
+
+
+# -- investigation notes and usage ------------------------------------------------------
+
+from logwatch.state import Investigation  # noqa: E402
+
+NOTE = {"cause": "The database refused connections.", "confidence": "medium",
+        "evidence": [{"call": 1, "quote": "connection refused"}], "next_step": "Check the database.", "warning": False}
+
+
+def inv(status="done", note=NOTE, sig="tier1:app", title="Restart loop: app"):
+    return Investigation(1, sig, "tier1", "app", title, {}, NOW, status, note)
+
+
+def test_notes_section_lists_notes_and_skips():
+    out = render_digest([], [], [], NOW, investigations=[inv(), inv("skipped:budget", None, "finding:access-denied:cf:app.example.com", "x"),
+                                                          inv("no_note:stop:refusal", None, "c12345678", "Cluster c12345678 in app")])
+    section = out[out.index("## Investigation notes"):]
+    assert "Written by a model" in section
+    assert "**Restart loop: app** (`tier1:app`), confidence medium" in section
+    assert "Evidence, call 1: `connection refused`" in section and "Next step: Check the database." in section
+    assert "`finding:access-denied:cf:app.example.com` (x): no note, skipped:budget" in section
+    assert "no note, no_note:stop:refusal" in section
+    assert "Nothing notable" in out  # a quiet day still carries the notes
+
+
+def test_note_without_evidence_and_with_warning():
+    n = dict(NOTE, evidence=[], confidence="low", warning=True)
+    out = render_digest([], [], [], NOW, investigations=[inv(note=n)])
+    assert "Evidence: no verified evidence" in out and "treat this note with care" in out
+
+
+def test_usage_line_by_purpose():
+    out = render_digest([SCAN], [], [], NOW, usage={"investigate": (3, 9000, 700), "classify": (1, 1200, 90)})
+    assert "Model use since the last digest: classify 1 call, 1200 tokens in, 90 out; investigate 3 calls, 9000 tokens in, 700 out." in out
+    assert "Model use" not in render_digest([SCAN], [], [], NOW, usage={})

@@ -12,6 +12,7 @@ from typing import Callable, Literal, Protocol
 import httpx
 
 from .config import Config
+from .investigate import request_tier1
 from .notify import enqueue
 from .state import State
 
@@ -186,6 +187,7 @@ def tier1_cycle(
                 if state.open_alert(down_key, "high", f"Service down: {name}", st.state, now):
                     state.record_event(name, "down", now)
                     enqueue(state, f"Service down: {name}", f"OpenRC reports {src.service} as {st.state}.", "high")
+                    request_tier1(config, state, name, f"Service down: {name}", f"OpenRC reports {src.service} as {st.state}.", now)
             elif st.state == "started":
                 state.clear_alert(unknown_key, now)
                 recovered = state.clear_alert(down_key, now)
@@ -207,12 +209,9 @@ def tier1_cycle(
             churn = state.count_events(name, "down", window_start) + state.count_events(name, "respawn", window_start)
             if churn >= config.restart_threshold:
                 if state.open_alert(loop_key, "high", f"Restart loop: {name}", str(churn), now):
-                    enqueue(
-                        state,
-                        f"Restart loop: {name}",
-                        f"{churn} crashes or respawns in the last {config.restart_window_s // 60} minutes.",
-                        "high",
-                    )
+                    loop_msg = f"{churn} crashes or respawns in the last {config.restart_window_s // 60} minutes."
+                    enqueue(state, f"Restart loop: {name}", loop_msg, "high")
+                    request_tier1(config, state, name, f"Restart loop: {name}", loop_msg, now)
             elif state.clear_alert(loop_key, now):
                 enqueue(state, f"Stable again: {name}", f"{src.service} has stopped restarting.", "low")
 
@@ -222,6 +221,7 @@ def tier1_cycle(
             if running is False:
                 if state.open_alert(key, "high", f"Container down: {name}", "", now):
                     enqueue(state, f"Container down: {name}", f"Container {src.docker} is not running.", "high")
+                    request_tier1(config, state, name, f"Container down: {name}", f"Container {src.docker} is not running.", now)
             elif running is True and state.clear_alert(key, now):
                 enqueue(state, f"Recovered: {name}", f"Container {src.docker} is running again.", "low")
 
@@ -248,7 +248,9 @@ def tier1_cycle(
     for victim in dict.fromkeys(victims):
         owner = next((s.name for s in config.sources if victim in (s.name, s.service, s.docker)), None)
         if owner:
-            enqueue(state, f"OOM kill: {owner}", f"The kernel killed {victim} for running out of memory.", "high")
+            oom_msg = f"The kernel killed {victim} for running out of memory."
+            enqueue(state, f"OOM kill: {owner}", oom_msg, "high")
+            request_tier1(config, state, owner, f"OOM kill: {owner}", oom_msg, now)
         else:
             detail = "" if victim == "*" else f" Process: {victim[:60]}."
             enqueue(state, "OOM kill in container", f"The kernel OOM killer ran in this container.{detail}", "high")

@@ -17,13 +17,14 @@ import json
 import httpx
 
 from .cloudflare import fetch_access_events
-from .cluster import cluster
+from .cluster import Cluster, cluster
 from .config import Config, ConfigError
 from .events import Event
-from .llm import AnthropicClient, LLMClient, classify
+from .investigate import InvestigatorDeps, enabled as investigator_enabled, request_cluster, request_finding, run_clusters, run_pending
+from .llm import AnthropicClient, AnthropicToolClient, Classification, LLMClient, classify
 from .notify import HomeAssistantNotifier, Notifier, enqueue, flush
 from .parse import parse_line
-from .report import render_digest, summarize
+from .report import SUSPICIOUS_RULE, render_digest, summarize
 from .rules import RuleSet
 from .services import OpenRCProbe, ServiceProbe, tier1_cycle
 from .state import State
@@ -70,6 +71,7 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
     for f in findings:
         if f.severity == "high":
             enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")
+            request_finding(config, state, f, now)
     state.add_remainder(remainder)
     return remainder
 
@@ -95,26 +97,80 @@ def _nudge_unwatched(state: State, unwatched: Unwatched) -> None:
     state.set_kv("unwatched:notified", json.dumps(sorted(keys)))  # forget what was added or ignored
 
 
+def _guard(what: str, fn: Callable[[], object]) -> object:
+    """For the digest's extras: a failure is printed and the digest ships without it."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        print(f"logwatch: {what} failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
+def _record_history(state: State, clusters: list[Cluster], classifications: list[Classification] | None, day: str) -> None:
+    by_id = {c.cluster_id: c for c in classifications or []}
+    rows = []
+    for c in clusters:
+        if c.id == "cother":
+            continue
+        k = by_id.get(c.id)
+        rows.append((c.id, c.source, c.template, c.count, k.category if k else None, k.severity if k else None,
+                     k.suspicious_content if k else None))
+    state.add_cluster_history(day, rows)
+
+
+def _investigate_clusters(
+    config: Config, state: State, deps: InvestigatorDeps | None, clusters: list[Cluster],
+    classifications: list[Classification] | None, now: datetime,
+) -> None:
+    """High, non-benign clusters get an investigation; suspicious ones are recorded as skipped."""
+    if deps is None or not investigator_enabled(config) or not classifications:
+        return
+    by_id = {c.cluster_id: c for c in classifications}
+    for c in clusters:
+        k = by_id.get(c.id)
+        if k is None or k.severity != "high" or k.category == "benign":
+            continue
+        flagged = deps.rules is not None and any(deps.rules.text_matches(SUSPICIOUS_RULE, t) for t in (c.template, *c.samples))
+        request_cluster(config, state, c, now, suspicious=k.suspicious_content or flagged)
+    run_clusters(config, state, deps, now)
+
+
+def _prune(config: Config, state: State, now: datetime) -> None:
+    cooldown = config.investigator.cooldown_s if config.investigator else 0
+    state.prune_investigations(now - max(timedelta(days=30), timedelta(seconds=cooldown)))
+    state.prune_cluster_history((now.date() - timedelta(days=30)).isoformat())
+    state.prune_usage(now - timedelta(days=90))
+
+
 def digest_cycle(
-    config: Config, state: State, client: LLMClient | None, now: datetime, scan: Scan | None = None
+    config: Config, state: State, client: LLMClient | None, now: datetime, scan: Scan | None = None,
+    investigator: InvestigatorDeps | None = None,
 ) -> Path:
     """Write the digest report and enqueue its notification. Returns the report path."""
     last = state.get_kv("digest:last")
     since = datetime.fromisoformat(last) if last else now - timedelta(hours=24)
     findings = state.findings_since(since)
     clusters = cluster(state.take_remainder(), max_clusters=100)
+    usage: list = []
     if not clusters:
         classifications = []
     elif client is None:
         classifications = None
     else:
-        classifications = classify(clusters, client, Path(config.state_dir) / "audit")
+        classifications = classify(clusters, client, Path(config.state_dir) / "audit", usage)
+
+    _guard("recording token usage", lambda: [state.add_usage(now, "classify", config.llm.model, u, ref) for u, ref in usage])
+    day = now.date().isoformat()
+    _guard("recording cluster history", lambda: _record_history(state, clusters, classifications, day))
+    _guard("investigating clusters", lambda: _investigate_clusters(config, state, investigator, clusters, classifications, now))
+    investigations = _guard("listing investigations", lambda: state.investigations_finished(since))
+    spent = _guard("summing token usage", lambda: state.usage_summary(since))
 
     report_dir = Path(config.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
-    path = report_dir / f"digest-{now.date().isoformat()}.md"
+    path = report_dir / f"digest-{day}.md"
     unwatched = _scan_unwatched(scan)
-    path.write_text(render_digest(findings, clusters, classifications, now, unwatched))
+    path.write_text(render_digest(findings, clusters, classifications, now, unwatched, investigations, spent))
 
     severity, counts = summarize(findings, clusters, classifications)
     note = "" if classifications is not None else " Model classification was unavailable."
@@ -123,6 +179,7 @@ def digest_cycle(
         _nudge_unwatched(state, unwatched)
     state.set_kv("digest:last", now.isoformat())
     state.prune_findings(now - timedelta(days=7))
+    _guard("pruning", lambda: _prune(config, state, now))
     return path
 
 
@@ -140,6 +197,7 @@ class Runtime:
     rules: RuleSet
     cf_fetch: CfFetch | None
     scan: Scan | None = None
+    investigator: InvestigatorDeps | None = None
 
 
 def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtime:
@@ -162,13 +220,26 @@ def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtim
             cf_fetch = lambda since: fetch_access_events(account, cf_token, since, http)  # noqa: E731
         else:
             print("logwatch: Cloudflare env vars are not set; Access logs will not be collected", file=sys.stderr)
+    probe = OpenRCProbe(docker_api_url=config.docker_api_url)
+    rules = RuleSet.load(Path(config.rules_path))
+    investigator: InvestigatorDeps | None = None
+    if config.investigator is not None and config.investigator.enabled:
+        inv_key = env.get(config.investigator.api_key_env)
+        if not inv_key:
+            print(
+                f"logwatch: {config.investigator.api_key_env} is not set; high alerts will ship without investigation notes",
+                file=sys.stderr,
+            )
+        tool_client = AnthropicToolClient(config.investigator.base_url, inv_key) if inv_key else None
+        investigator = InvestigatorDeps(client=tool_client, probe=probe, rules=rules)
     return Runtime(
-        probe=OpenRCProbe(docker_api_url=config.docker_api_url),
+        probe=probe,
         notifier=HomeAssistantNotifier(config.notify.base_url, token, config.notify.service),
         client=client,
-        rules=RuleSet.load(Path(config.rules_path)),
+        rules=rules,
         cf_fetch=cf_fetch,
         scan=lambda: find_unwatched(config),
+        investigator=investigator,
     )
 
 
@@ -203,7 +274,10 @@ def run_forever(config: Config) -> None:
         due = digest_due(local, datetime.fromisoformat(stored) if stored else None, config.digest_time)
         if due and mono - last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
             last_digest_try = mono
-            _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan))
+            _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan, rt.investigator))
         _safe("notify", lambda: flush(state, rt.notifier))
+        # After flush, so the alert is delivered before the model is called. One per pass;
+        # Tier 1 waits at most max_seconds while it runs.
+        _safe("investigate", lambda: run_pending(config, state, rt.investigator, datetime.now(timezone.utc)))
         stop.wait(5)
     state.close()

@@ -96,6 +96,12 @@ vim /etc/conf.d/logwatch
   are kept about 24 hours; logwatch polls hourly.
 - **Model key:** used once a day for the digest. Only redacted cluster templates and up to
   two redacted sample lines per cluster are sent. Set `llm.enabled: false` to send nothing.
+- **Investigator key** (`LOGWATCH_INVESTIGATOR_API_KEY`, only if you enable the optional
+  `investigator:` block): create a **separate** key in the Claude Console, in its own workspace
+  with its own spend limit, so it can be capped or revoked without touching the digest key. See
+  "Investigation notes" below. If you installed before this existed, add the line
+  `export LOGWATCH_INVESTIGATOR_API_KEY=""` to `/etc/conf.d/logwatch` yourself: the installer never
+  overwrites an existing secrets file or config.
 
 ## 5. Check before starting (root shell, runs as logwatch)
 
@@ -166,13 +172,81 @@ It edits the config as text, so your comments and layout stay. If the layout is 
 cannot edit safely (flow style such as `sources: [...]`), it writes nothing and prints the
 entries to paste by hand.
 
+## Investigation notes (optional)
+
+Off unless the config has an `investigator:` block with `enabled: true` (the example config has
+it commented out). When a high alert fires (service down, restart loop, container down, an OOM
+kill of a declared source, a high rule finding, or a cluster the digest model rated high), a
+second model reads around the failure and writes a short note: the likely cause, up to three
+quoted pieces of evidence, and one next step for you. The note arrives as a second, low
+notification titled `Note: <alert title>`, and every note, skip, and failure is listed under
+"Investigation notes" in the next digest. Notes on clusters appear only in the digest.
+
+The alert itself is never delayed or changed: it is queued and delivered before the model is
+called. If the key is unset, the API fails, the reply is refused or cut off, or a cap is reached,
+there is simply no note, and the digest says why. The same alert is investigated at most once per
+`cooldown_s` (default 24 hours).
+
+**What the model can do.** Seven fixed tools, all read-only: the last lines of a log file declared
+in the config (picked by source name and index, never by path), lines around a log cluster, the
+service or container state Tier 1 already reads, restart history and earlier findings from the
+state database, how often the same message appeared in earlier digests, and `submit_note`. There
+is no shell, no path, pattern, or URL argument, and no tool that changes anything. Nothing the
+model writes is executed; the next step is a sentence for you, and links are removed from the note.
+
+**What is sent.** The alert title and message (or the finding's summary and samples, or the
+cluster's template and samples), the list of source names with each log's index and file base
+name, and the result of each tool call. Everything passes through the same redaction as the logs,
+a second secret scan, and address stand-ins: each distinct IP address becomes `<ip-1>`, `<ip-2>`,
+and so on within one investigation, so the model can see "all from one address" without seeing
+it. The mapping stays in memory and is never sent, written, or stored.
+
+**Log text is data, not instruction.** Anyone who can get a line into a log can address the model.
+The prompt tells it to describe such text and never follow it, but the prompt is not the control:
+the model can only read what you declared, and nothing it returns triggers an action. The worst a
+successful injection can do is a misleading note and wasted tokens. Each quote in the note must
+appear in the tool result it cites or it is dropped, and a note from an investigation whose log
+text addressed the reader carries the line "Log text in this investigation addressed the reader;
+treat this note with care" and low confidence. Clusters flagged as suspicious are not
+investigated at all. An attacker who can cause high findings can cause investigations; the
+cool-down and `max_per_day` bound how often.
+
+**Cost.** The caps are in tokens, because prices change and `base_url` may be a gateway. At 2 USD
+per million input tokens and 10 USD per million output tokens for `claude-sonnet-5-5`, with the
+defaults:
+
+| Cap | Default | Worst case |
+|---|---|---|
+| One investigation, input (`max_input_tokens`) | 60,000 | 60,000 x 2 / 1,000,000 = 0.12 USD |
+| One investigation, output (`max_output_tokens`, thinking included) | 8,000 | 8,000 x 10 / 1,000,000 = 0.08 USD |
+| One investigation | | 0.20 USD |
+| Per day (`max_per_day`) | 5 | 5 x 0.20 = 1.00 USD |
+| Per day, input (`daily_input_tokens`) | 300,000 | 300,000 x 2 / 1,000,000 = 0.60 USD |
+| Per day, output (`daily_output_tokens`) | 40,000 | 40,000 x 10 / 1,000,000 = 0.40 USD |
+
+Before each model call, logwatch adds the input tokens already recorded for the investigation to
+an estimate of the next request (its characters divided by 3) and stops if that would pass
+`max_input_tokens`. Each reply may use at most 4,096 output tokens and never more than what is left
+of `max_output_tokens`, so that cap cannot be passed; with less than 1,024 left, it stops instead
+of paying for one more request. Cache reads and writes count as input. Before starting, it sums the last 24 hours and records
+`skipped:budget` if a daily cap or `max_per_day` has been reached. The Console spend limit on the
+separate key is the backstop. Each digest has a line with the model calls and tokens since the
+previous one, for the digest model and the investigator separately.
+
+**Tier 1 delay.** An investigation runs in the service loop, without a thread, for at most
+`max_seconds` (default 90). While it runs, Tier 1 checks are late by up to that long. Cluster
+investigations run while the digest is written, one after another, each within the same limit.
+
+To run pending investigations by hand: `run_as_logwatch once investigate /etc/logwatch/config.yaml`.
+
 ## Where things are
 
 | What | Where |
 |---|---|
-| State (cursors, alerts, queue) | `/var/lib/logwatch/logwatch.db` |
+| State (cursors, alerts, queue, investigations, token usage) | `/var/lib/logwatch/logwatch.db` |
 | Digests | `/var/lib/logwatch/reports/digest-YYYY-MM-DD.md` |
 | Every model request and response | `/var/lib/logwatch/audit/*.json` |
+| Every investigation: requests, responses, tool calls, results, outcome (never the key) | `/var/lib/logwatch/audit/investigations/*.json` |
 | Service output | `/var/log/logwatch/` |
 
 The audit and report directories are not pruned automatically.
@@ -196,5 +270,5 @@ deluser logwatch
 # and undo step 3: remove logwatch from app groups, or setfacl -R -x u:logwatch /var/log/<app>
 ```
 
-Revoke the Home Assistant token, the Cloudflare token, and the model key if they were
-created only for this.
+Revoke the Home Assistant token, the Cloudflare token, the model key, and the investigator key
+if they were created only for this.

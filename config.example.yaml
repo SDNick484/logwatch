@@ -16,6 +16,27 @@ llm:
   model: claude-haiku-5-5
   api_key_env: LOGWATCH_LLM_API_KEY     # name of the env var, never the key itself
 
+# Phase 2 investigator (optional; absent or enabled: false means off). On a high alert, a
+# stronger model with seven read-only tools writes a short root-cause note that follows the
+# alert as a second, low notification and appears in the next digest. Use its own key, with
+# its own spend limit. Defaults shown; see deploy/install.md for the cost arithmetic.
+# investigator:
+#   enabled: true
+#   base_url: https://api.anthropic.com
+#   model: claude-sonnet-5-5
+#   api_key_env: LOGWATCH_INVESTIGATOR_API_KEY   # name of the env var, never the key itself
+#   effort: medium                  # sent as output_config.effort; empty sends nothing
+#   cooldown_s: 86400               # one investigation per alert signature per this many seconds
+#   max_per_day: 5                  # investigations started in any 24 hours
+#   max_turns: 6                    # model calls per investigation
+#   max_seconds: 90                 # wall-clock limit; Tier 1 checks wait this long at most
+#   max_input_tokens: 60000         # per investigation, summed over its calls
+#   max_output_tokens: 8000         # per investigation, thinking included
+#   daily_input_tokens: 300000      # rolling 24 hours
+#   daily_output_tokens: 40000      # rolling 24 hours
+#   max_tool_result_chars: 6000     # per tool result, after redaction
+#   context_bytes: 1048576          # how far back cluster_context and log_tail read
+
 notify:
   base_url: http://homeassistant.example:8123
   token_env: LOGWATCH_HA_TOKEN

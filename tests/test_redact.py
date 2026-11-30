@@ -85,3 +85,22 @@ def test_residual_scan_leaves_ordinary_words():
 def test_residual_scan_leaves_placeholders():
     line = "user <*> took <*>ms token=<redacted>"
     assert residual_secret_scan(line) == line
+
+
+from logwatch.redact import AddressStandIns, mask_addresses  # noqa: E402
+
+
+def test_stand_ins_are_consistent_within_one_investigation():
+    s = AddressStandIns()
+    assert s("from 192.0.2.1 and 2001:db8::1") == "from <ip-1> and <ip-2>"
+    assert s("again 192.0.2.1, new 198.51.100.2, and 2001:DB8::1") == "again <ip-1>, new <ip-3>, and <ip-2>"
+    assert AddressStandIns()("198.51.100.2") == "<ip-1>"  # a new investigation starts over
+
+
+def test_stand_ins_leave_times_and_versions_alone():
+    s = AddressStandIns()
+    assert s("at 12:00:01 version 1.2.3") == "at 12:00:01 version 1.2.3"
+
+
+def test_tier2_masking_is_unchanged():
+    assert mask_addresses("192.0.2.1 and 192.0.2.2") == "<ip> and <ip>"

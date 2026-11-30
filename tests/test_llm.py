@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from logwatch.cluster import Cluster
 from logwatch.llm import AnthropicClient, Classification, build_request, classify
@@ -215,3 +216,199 @@ def test_truncated_reply_is_reported_and_not_retried(tmp_path):
 def test_prompt_asks_for_short_summaries():
     system, _ = build_request([C1])
     assert "15 words" in system
+
+
+# -- token usage -----------------------------------------------------------------------
+
+def test_usage_is_handed_to_the_caller_with_its_audit_file(tmp_path):
+    usage = {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+
+    def handler(request):
+        return httpx.Response(200, json={"content": [{"type": "text", "text": reply(item("c11111111"))}], "usage": usage})
+
+    client = AnthropicClient("https://llm.example", "k", "m", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    sink = []
+    assert classify([C1], client, tmp_path, sink) is not None
+    (audit,) = list(tmp_path.iterdir())
+    assert sink == [(usage, audit.name)]
+    assert json.loads(audit.read_text())["usage"] == [usage]
+    assert client.take_usage() == []
+
+
+def test_truncated_reply_still_reports_usage(tmp_path):
+    def handler(request):
+        return httpx.Response(200, json={"stop_reason": "max_tokens", "content": [], "usage": {"input_tokens": 5, "output_tokens": 4096}})
+
+    client = AnthropicClient("https://llm.example", "k", "m", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    sink = []
+    classify([C1], client, tmp_path, sink)
+    assert [u["output_tokens"] for u, _ in sink] == [4096]
+
+
+def test_clients_without_usage_still_work(tmp_path):
+    sink = []
+    assert classify([C1], Fake(reply(item("c11111111"))), tmp_path, sink) is not None
+    assert sink == []
+
+
+# -- the tool-use loop ------------------------------------------------------------------
+
+from logwatch.llm import NUDGE, AnthropicToolClient, LoopLimits, run_tool_loop  # noqa: E402
+
+LIMITS = LoopLimits(max_turns=6, max_seconds=90, max_input_tokens=60000, max_output_tokens=8000)
+TOOLS = [{"name": "probe", "description": "d", "strict": True,
+          "input_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}]
+
+
+class Seq:
+    def __init__(self, *replies):
+        self.replies, self.bodies = list(replies), []
+
+    def create(self, body, timeout):
+        self.bodies.append(json.loads(json.dumps(body)))
+        r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def tool_use(id, name="probe", args=None):
+    return {"type": "tool_use", "id": id, "name": name, "input": args if args is not None else {}}
+
+
+def answer(*blocks, stop="tool_use", usage=None):
+    return {"content": list(blocks), "stop_reason": stop, "usage": usage or {"input_tokens": 100, "output_tokens": 10}}
+
+
+NOTE = answer(tool_use("n1", "submit_note", {"cause": "c"}))
+
+
+def loop(client, limits=LIMITS, execute=None, effort="medium", clock=lambda: 0.0):
+    calls = []
+
+    def run(name, args):
+        calls.append((name, args))
+        return (execute or (lambda n, a: (f"result of {n}", False)))(name, args)
+
+    out = run_tool_loop(client, model="claude-sonnet-5-5", effort=effort, system="sys", tools=TOOLS,
+                        first_message="first", execute=run, limits=limits, clock=clock)
+    return out, calls
+
+
+def test_thinking_blocks_are_replayed_unchanged():
+    first = answer({"type": "thinking", "thinking": "", "signature": "EqQBCkgIBxABGAIiQ..."},
+                   {"type": "redacted_thinking", "data": "opaque"}, tool_use("t1"))
+    client = Seq(first, NOTE)
+    out, _ = loop(client)
+    assert out.note == {"cause": "c"} and out.reason == "note"
+    assert client.bodies[1]["messages"][1] == {"role": "assistant", "content": first["content"]}
+
+
+def test_parallel_tool_calls_get_one_result_message_and_errors_are_kept():
+    client = Seq(answer(tool_use("t1"), tool_use("t2", "other"), tool_use("t3")), NOTE)
+    out, calls = loop(client, execute=lambda n, a: ("no such tool", True) if n == "other" else ("ok", False))
+    assert [c[0] for c in calls] == ["probe", "other", "probe"]
+    msgs = client.bodies[1]["messages"]
+    assert len(msgs) == 3 and msgs[2]["role"] == "user"
+    assert [(r["tool_use_id"], r.get("is_error", False)) for r in msgs[2]["content"]] == [("t1", False), ("t2", True), ("t3", False)]
+
+
+def test_end_turn_gets_one_nudge():
+    client = Seq(answer({"type": "text", "text": "done"}, stop="end_turn"), NOTE)
+    out, _ = loop(client)
+    assert out.reason == "note" and client.bodies[1]["messages"][-1] == {"role": "user", "content": NUDGE}
+    client = Seq(answer({"type": "text", "text": "done"}, stop="end_turn"), answer({"type": "text", "text": "still done"}, stop="end_turn"))
+    out, _ = loop(client)
+    assert out.note is None and out.reason == "end_turn" and len(client.bodies) == 2
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "refusal", "pause_turn", "stop_sequence", None])
+def test_other_stop_reasons_end_with_no_note(stop):
+    client = Seq(answer({"type": "text", "text": "x"}, stop=stop))
+    out, _ = loop(client)
+    assert out.note is None and out.reason == f"stop:{stop}" and len(client.bodies) == 1
+
+
+def test_max_turns():
+    client = Seq(*[answer(tool_use(f"t{i}")) for i in range(3)])
+    out, calls = loop(client, limits=LoopLimits(3, 90, 60000, 8000))
+    assert out.reason == "max_turns" and len(client.bodies) == 3 and len(calls) == 3
+
+
+def test_max_seconds():
+    ticks = iter([0.0, 0.0, 0.0, 95.0])
+    client = Seq(answer(tool_use("t1")), NOTE)
+    out, _ = loop(client, clock=lambda: next(ticks))
+    assert out.reason == "max_seconds" and len(client.bodies) == 1
+
+
+def test_one_retry_on_transport_errors_only():
+    client = Seq(httpx.ConnectError("x"), NOTE)
+    assert loop(client)[0].reason == "note" and len(client.bodies) == 2
+    client = Seq(httpx.ConnectError("x"), httpx.ReadTimeout("y"), NOTE)
+    out, _ = loop(client)
+    assert out.reason == "error:ReadTimeout" and len(client.bodies) == 2
+    client = Seq(RuntimeError("x"), NOTE)
+    out, _ = loop(client)
+    assert out.reason == "error:RuntimeError" and len(client.bodies) == 1
+
+
+def test_input_cap_stops_before_the_call_that_would_pass_it():
+    out, _ = loop(Seq(NOTE), limits=LoopLimits(6, 90, 100, 8000))
+    assert out.reason == "input_cap" and out.exchanges == []
+    client = Seq(answer(tool_use("t1"), usage={"input_tokens": 1900, "output_tokens": 5}), NOTE)
+    out, _ = loop(client, limits=LoopLimits(6, 90, 2000, 8000))
+    assert out.reason == "input_cap" and len(client.bodies) == 1 and out.input_tokens == 1900
+
+
+def test_output_cap_counts_thinking():
+    client = Seq(answer(tool_use("t1"), usage={"input_tokens": 10, "output_tokens": 8000}), NOTE)
+    out, _ = loop(client)
+    assert out.reason == "output_cap" and len(client.bodies) == 1
+
+
+def test_output_cap_is_hard():
+    client = Seq(answer(tool_use("t1"), usage={"input_tokens": 10, "output_tokens": 5000}),
+                 answer(tool_use("t2"), usage={"input_tokens": 10, "output_tokens": 2000}), NOTE)
+    out, _ = loop(client)
+    assert [b["max_tokens"] for b in client.bodies] == [4096, 3000]
+    assert out.reason == "output_cap" and out.output_tokens == 7000  # 1000 left is too little for a reply
+
+
+def test_cache_tokens_count_as_input():
+    u = {"input_tokens": 10, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 500, "output_tokens": 3}
+    out, _ = loop(Seq(answer(tool_use("n1", "submit_note", {"cause": "c"}), usage=u)))
+    assert (out.input_tokens, out.output_tokens) == (1510, 3)
+
+
+def test_empty_effort_sends_no_output_config():
+    client = Seq(NOTE)
+    loop(client, effort="")
+    assert "output_config" not in client.bodies[0]
+    client = Seq(NOTE)
+    loop(client, effort="low")
+    assert client.bodies[0]["output_config"] == {"effort": "low"}
+
+
+def test_tool_client_request_shape():
+    seen = {}
+
+    def handler(request):
+        seen["url"], seen["key"], seen["body"] = str(request.url), request.headers["x-api-key"], json.loads(request.content)
+        seen["version"] = request.headers["anthropic-version"]
+        return httpx.Response(200, json=NOTE)
+
+    client = AnthropicToolClient("https://llm.example/", "sk-inv", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    out, _ = loop(client)
+    assert out.reason == "note"
+    assert seen["url"] == "https://llm.example/v1/messages" and seen["key"] == "sk-inv" and seen["version"] == "2023-06-01"
+    body = seen["body"]
+    assert set(body) == {"model", "max_tokens", "system", "tools", "messages", "output_config"}
+    assert body["tools"][0]["strict"] is True
+
+
+def test_http_error_from_tool_client_is_no_note():
+    client = AnthropicToolClient("https://llm.example", "k",
+                                 http_client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(400, json={}))))
+    out, _ = loop(client)
+    assert out.note is None and out.reason == "error:HTTPStatusError" and len(out.exchanges) == 1

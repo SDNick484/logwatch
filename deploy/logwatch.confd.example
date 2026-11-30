@@ -8,6 +8,10 @@ export LOGWATCH_HA_TOKEN=""
 # Model API key for the digest. Leave empty to ship digests without model classification.
 export LOGWATCH_LLM_API_KEY=""
 
+# Model API key for the Phase 2 investigator (only read when `investigator.enabled: true`).
+# Use a separate key with its own spend limit, so it can be capped or revoked on its own.
+export LOGWATCH_INVESTIGATOR_API_KEY=""
+
 # Cloudflare: account id (32 hex characters) and an API token with only
 # "Access: Audit Logs Read". Leave empty to skip Access logs.
 export LOGWATCH_CF_ACCOUNT_ID=""

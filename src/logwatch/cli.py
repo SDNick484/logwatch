@@ -11,6 +11,7 @@ from .config import ConfigError, load_config
 from .notify import flush
 from .replay import replay
 from .rules import RuleSet
+from .investigate import run_pending
 from .runner import build_runtime, collect_cycle, digest_cycle, run_forever
 from .services import tier1_cycle
 from .state import State
@@ -26,7 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run the service loop")
     r.add_argument("config")
     o = sub.add_parser("once", help="run one cycle and deliver pending notifications")
-    o.add_argument("cycle", choices=["tier1", "collect", "digest"])
+    o.add_argument("cycle", choices=["tier1", "collect", "digest", "investigate"])
     o.add_argument("config")
     y = sub.add_parser("replay", help="replay a synthetic incident fixture")
     y.add_argument("fixture")
@@ -65,6 +66,8 @@ def _check_config(path: str) -> int:
         wanted.append(config.llm.api_key_env)
     if config.cloudflare:
         wanted += [config.cloudflare.account_id_env, config.cloudflare.token_env]
+    if config.investigator is not None and config.investigator.enabled:
+        wanted.append(config.investigator.api_key_env)
     for name in wanted:
         if not os.environ.get(name):
             print(f"warning: environment variable {name} is not set")
@@ -81,8 +84,17 @@ def _once(cycle: str, path: str) -> int:
     elif cycle == "collect":
         remainder = collect_cycle(config, state, rt.rules, now, rt.cf_fetch)
         print(f"collected; {len(remainder)} unmatched lines held for the digest")
+    elif cycle == "digest":
+        print(f"digest written to {digest_cycle(config, state, rt.client, datetime.now().astimezone(), rt.scan, rt.investigator)}")
     else:
-        print(f"digest written to {digest_cycle(config, state, rt.client, datetime.now().astimezone(), rt.scan)}")
+        flush(state, rt.notifier)  # alerts first, as in the service loop
+        if rt.investigator is None:
+            print("investigator is not enabled in this config")
+        ran = 0
+        while (outcome := run_pending(config, state, rt.investigator, datetime.now(timezone.utc))) is not None:
+            ran += 1
+            print(f"investigation: {outcome.status}")
+        print(f"{ran} pending investigations run")
     delivered = flush(state, rt.notifier)
     print(f"{delivered} notifications delivered, {len(state.outbox_pending())} still queued, {len(state.open_alerts())} alerts open")
     state.close()

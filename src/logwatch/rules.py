@@ -105,6 +105,11 @@ class RuleSet:
             )
         return cls(noise, rules)
 
+    def text_matches(self, rule_name: str, text: str) -> bool:
+        """Whether a rule's text matchers match a bare line (its source restriction and field matchers aside)."""
+        e = Event(source="", file="", ts=None, text=text)
+        return any(any(m(e) for m in r.matchers) for r in self._rules if r.name == rule_name)
+
     def _is_noise(self, e: Event) -> bool:
         return any((src is None or src == e.source) and rx.search(e.text) for src, rx in self._noise)
 
