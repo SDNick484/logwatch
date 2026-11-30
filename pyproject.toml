@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "logwatch"
 version = "0.1.0"
 description = "Read-only service and log watcher with a tool-less LLM digest"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = ["PyYAML>=6", "httpx>=0.27"]
 
 [project.optional-dependencies]

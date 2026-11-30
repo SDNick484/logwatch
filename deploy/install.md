@@ -4,7 +4,7 @@ These steps were written without access to the target container and have not bee
 there. Read each command before running it. Steps marked **root** change the system and
 are run by you; the service itself never runs as root and never needs these rights.
 
-Requires Python 3.11 or newer (`python3 --version`).
+Requires Python 3.12 or newer (`python3 --version`).
 
 ## Quick install (script)
 
