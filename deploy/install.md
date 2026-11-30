@@ -239,6 +239,45 @@ investigations run while the digest is written, one after another, each within t
 
 To run pending investigations by hand: `run_as_logwatch once investigate /etc/logwatch/config.yaml`.
 
+### Investigating by hand
+
+To ask for the same first look when nothing alerted (a medium finding that looks odd, a service that
+feels slow, a cluster from this morning's digest), run the investigator once and read the note in
+your terminal:
+
+```sh
+run_as_logwatch investigate /etc/logwatch/config.yaml --source dinner-app
+run_as_logwatch investigate /etc/logwatch/config.yaml --cluster c0123abcd
+run_as_logwatch investigate /etc/logwatch/config.yaml --source dinner-app --question "'why are uploads slow since Tuesday?'"
+```
+
+Give exactly one of `--source` (a source name from the config) and `--cluster` (an id from a digest,
+kept for 30 days). `--question` is optional, at most 500 characters. The helper flattens its
+arguments into one `su` command line, so wrap a question in single quotes inside the double quotes,
+as above, and leave single quotes out of it. The question is redacted and has its angle brackets
+escaped like any other text, and it goes to the model outside the log data, labelled as yours.
+
+- **Never as root.** The command refuses (exit 2) and prints the `su logwatch` form to use. Root would
+  create the database's `-wal` and `-shm` files owned by root, which stops the service from opening
+  them, and would read logs with more rights than the service has. `run_as_logwatch` loads
+  `/etc/conf.d/logwatch` (as root, before `su`), so the investigator key reaches the command.
+- **It counts against the caps.** The cool-down does not apply, since you asked, but `max_per_day`
+  and the daily token caps do, and a run spends the same tokens as an automatic one. When a cap is
+  reached it prints which, records `skipped:budget`, and exits 1.
+- **Nothing is sent.** No notification goes out. The run is recorded like any other (kind `manual`,
+  audit file under `/var/lib/logwatch/audit/investigations/`), and the next digest lists the note
+  under "Investigation notes" marked "requested by hand".
+- **Needs the investigator on.** If the block is missing or disabled, or its key variable is unset,
+  it says so and exits 2 without a model call. A cluster flagged as suspicious content is not sent to
+  a model, as in the automatic path; read its raw log instead.
+- **The service can keep running.** The command waits up to 10 seconds for the database and writes in
+  short transactions.
+
+Exit status: 0 when a note was printed, 1 when the run ended without one (a cap, a refusal, a cut-off
+reply, no valid note; it says which), 2 for a usage or config error. The note is labelled as written by
+a model, lists each quote with the tool call it came from, and carries the warning line when log text
+addressed the reader.
+
 ## Where things are
 
 | What | Where |

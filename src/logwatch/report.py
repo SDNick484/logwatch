@@ -96,6 +96,10 @@ def _unwatched_section(u: Unwatched) -> list[str]:
 NOTE_WARNING = "Log text in this investigation addressed the reader; treat this note with care"
 
 
+def _by_hand(r: "Investigation") -> str:
+    return ", requested by hand" if r.kind == "manual" else ""
+
+
 def _investigation_section(rows: list["Investigation"]) -> list[str]:
     notes = [r for r in rows if r.note is not None]
     others = [r for r in rows if r.note is None]
@@ -104,7 +108,7 @@ def _investigation_section(rows: list["Investigation"]) -> list[str]:
         out += ["Written by a model from redacted log excerpts. Check the evidence before acting on it.", ""]
     for r in notes:
         n = r.note
-        out.append(f"- **{_plain(r.title, 120)}** ({_code(r.signature, 120)}), confidence {_plain(n.get('confidence', 'low'), 10)}")
+        out.append(f"- **{_plain(r.title, 120)}** ({_code(r.signature, 120)}){_by_hand(r)}, confidence {_plain(n.get('confidence', 'low'), 10)}")
         if n.get("warning"):
             out.append(f"  - {NOTE_WARNING}")
         out.append(f"  - Cause: {_plain(n.get('cause', ''), 300)}")
@@ -116,7 +120,7 @@ def _investigation_section(rows: list["Investigation"]) -> list[str]:
         if n.get("next_step"):
             out.append(f"  - Next step: {_plain(n['next_step'], 200)}")
     for r in others:
-        out.append(f"- {_code(r.signature, 120)} ({_plain(r.title, 120)}): no note, {_plain(r.status, 60)}")
+        out.append(f"- {_code(r.signature, 120)} ({_plain(r.title, 120)}){_by_hand(r)}: no note, {_plain(r.status, 60)}")
     out.append("")
     return out
 
