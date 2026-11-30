@@ -101,3 +101,83 @@ def test_bulk_remainder_insert_is_one_transaction(tmp_path):
     assert len(back) == 20_000 and back[0].text == "line 0" and back[0].fields == {"path": "/x"}
     assert s.take_remainder() == []
     assert took < 2.0, f"bulk insert took {took:.1f}s"
+
+
+# -- investigations, cluster history, usage --------------------------------------------
+
+OLD_SCHEMA = """
+CREATE TABLE cursors (path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL);
+CREATE TABLE alerts (key TEXT PRIMARY KEY, severity TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, opened REAL NOT NULL);
+CREATE TABLE events (id INTEGER PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, ts REAL NOT NULL);
+CREATE TABLE findings (id INTEGER PRIMARY KEY, ts REAL NOT NULL, body TEXT NOT NULL);
+CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, message TEXT NOT NULL, severity TEXT NOT NULL);
+CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE remainder (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+INSERT INTO cursors VALUES ('/var/log/a.log', 7, 42);
+INSERT INTO alerts VALUES ('svc:app:down', 'high', 't', 'm', 1.0);
+INSERT INTO outbox (title, message, severity) VALUES ('queued', 'm', 'high');
+INSERT INTO kv VALUES ('digest:last', '2026-01-01T07:00:00+00:00');
+"""
+
+
+def test_new_tables_are_added_to_an_existing_database(tmp_path):
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "s.db")
+    db.executescript(OLD_SCHEMA)
+    db.close()
+    s = _state(tmp_path)
+    assert s.get_cursor("/var/log/a.log") == Cursor(7, 42)
+    assert s.open_alerts() == [("svc:app:down", "high")]
+    assert [t for _, t, _, _ in s.outbox_pending()] == ["queued"]
+    assert s.get_kv("digest:last") == "2026-01-01T07:00:00+00:00"
+    tables = {r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"investigations", "cluster_history", "usage"} <= tables
+
+
+def test_investigation_lifecycle(tmp_path):
+    s = _state(tmp_path)
+    a = s.request_investigation("tier1:app", "tier1", "app", "Service down: app", {"alert": "x"}, NOW, 3600)
+    assert s.request_investigation("tier1:app", "tier1", "app", "Restart loop: app", {}, NOW + timedelta(minutes=5), 3600) is None
+    assert [i.id for i in s.pending_investigations(("tier1",))] == [a]
+    assert s.pending_investigations(("cluster",)) == []
+    s.start_investigation(a, NOW)
+    assert s.investigations_started(NOW - timedelta(hours=1)) == 1
+    s.finish_investigation(a, "done", NOW, {"cause": "c"}, 10, 2)
+    (row,) = s.investigations_finished(NOW - timedelta(hours=1))
+    assert (row.status, row.note, row.input_tokens, row.payload, row.requested) == ("done", {"cause": "c"}, 10, {"alert": "x"}, NOW)
+    assert s.investigations_finished(NOW + timedelta(seconds=1)) == []
+    s.prune_investigations(NOW + timedelta(days=1))
+    assert s.get_investigation(a) is None
+
+
+def test_skipped_request_is_finished_at_once(tmp_path):
+    s = _state(tmp_path)
+    s.request_investigation("c12345678", "cluster", "app", "t", {}, NOW, 60, status="skipped:suspicious")
+    assert s.pending_investigations(("cluster",)) == []
+    assert [i.status for i in s.investigations_finished(NOW)] == ["skipped:suspicious"]
+
+
+def test_cluster_history_and_pruning(tmp_path):
+    s = _state(tmp_path)
+    s.add_cluster_history("2025-11-01", [("c00000001", "app", "old <*>", 1, None, None, None)])
+    s.add_cluster_history("2025-12-31", [("c00000001", "app", "old <*>", 4, "app_error", "high", False)])
+    s.add_cluster_history("2025-12-31", [("c00000001", "app", "old <*>", 2, "app_error", "high", True)])
+    assert s.cluster_known("c00000001") == ("app", "old <*>") and s.cluster_known("c00000002") is None
+    rows = s.cluster_history("c00000001", 30)
+    assert [(r.day, r.count, r.suspicious) for r in rows] == [("2025-12-31", 6, True), ("2025-11-01", 1, None)]
+    assert len(s.cluster_history("c00000001", 1)) == 1
+    s.prune_cluster_history("2025-12-01")
+    assert [r.day for r in s.cluster_history("c00000001", 30)] == ["2025-12-31"]
+
+
+def test_usage_rows_sums_and_pruning(tmp_path):
+    s = _state(tmp_path)
+    s.add_usage(NOW, "classify", "m", {"input_tokens": 100, "output_tokens": 10}, "1.json")
+    s.add_usage(NOW, "investigate", "m", {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 50,
+                                         "cache_creation_input_tokens": 5}, "investigations/2.json")
+    s.add_usage(NOW - timedelta(days=100), "investigate", "m", {"input_tokens": 9, "output_tokens": "bad"}, "x")
+    assert s.usage_totals("investigate", NOW - timedelta(hours=1)) == (155, 10)
+    assert s.usage_summary(NOW - timedelta(hours=1)) == {"classify": (1, 100, 10), "investigate": (1, 155, 10)}
+    s.prune_usage(NOW - timedelta(days=90))
+    assert s.usage_totals("investigate", NOW - timedelta(days=365)) == (155, 10)

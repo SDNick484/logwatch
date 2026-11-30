@@ -4,8 +4,9 @@ A small, read-only log watcher for a single Linux host or container.
 
 - **Tier 1 (no AI):** every 2 minutes, checks that declared services are up and alerts on crashes, restart loops, OOM kills, and silent logs.
 - **Tier 2 (digest):** hourly, tails declared log files, redacts secrets, applies YAML rules, clusters whatever is left, and asks a tool-less LLM to classify the clusters. One digest per day; high-severity findings alert immediately.
+- **Investigator (optional, off by default):** on a high alert, a second model with seven read-only tools (the tail of a declared log, service state, restart history, earlier findings and digests) writes a short root-cause note. The note follows the alert as a second, low notification and appears in the next digest. The alert never waits for it, and token caps bound what it can spend.
 
-It never restarts, blocks, or edits anything. Log text is treated as untrusted data.
+It never restarts, blocks, or edits anything, and neither does the investigator: its tools only read files and tables the config declares. Log text is treated as untrusted data, and nothing reaches a model before redaction.
 
 ## Quick start (development)
 

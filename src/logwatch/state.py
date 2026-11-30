@@ -1,10 +1,10 @@
-"""SQLite-backed state: file cursors, alerts, events, findings, outbox."""
+"""SQLite-backed state: file cursors, alerts, events, findings, outbox, investigations, usage."""
 from __future__ import annotations
 
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .events import Event, Finding
@@ -20,6 +20,18 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, title T
     message TEXT NOT NULL, severity TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remainder (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS investigations (id INTEGER PRIMARY KEY AUTOINCREMENT, signature TEXT NOT NULL,
+    kind TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL, requested REAL NOT NULL,
+    started REAL, finished REAL, status TEXT NOT NULL, note TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS investigations_sig ON investigations (signature, requested);
+CREATE TABLE IF NOT EXISTS cluster_history (cluster_id TEXT NOT NULL, day TEXT NOT NULL, source TEXT NOT NULL,
+    template TEXT NOT NULL, count INTEGER NOT NULL, category TEXT, severity TEXT, suspicious INTEGER,
+    PRIMARY KEY (cluster_id, day));
+CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, purpose TEXT NOT NULL,
+    model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, audit TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_idx ON usage (purpose, ts);
 """
 
 
@@ -27,6 +39,41 @@ CREATE TABLE IF NOT EXISTS remainder (id INTEGER PRIMARY KEY, body TEXT NOT NULL
 class Cursor:
     inode: int
     offset: int
+
+
+@dataclass(frozen=True)
+class Investigation:
+    id: int
+    signature: str
+    kind: str  # tier1, finding, or cluster
+    source: str
+    title: str
+    payload: dict
+    requested: datetime
+    status: str  # pending, done, skipped:<why>, or no_note:<why>
+    note: dict | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class HistoryRow:
+    day: str
+    count: int
+    category: str | None
+    severity: str | None
+    suspicious: bool | None
+
+
+_INV_COLS = "id, signature, kind, source, title, payload, requested, status, note, input_tokens, output_tokens"
+
+
+def _investigation(row: tuple) -> Investigation:
+    id_, sig, kind, source, title, payload, requested, status, note, tin, tout = row
+    return Investigation(
+        id_, sig, kind, source, title, json.loads(payload), datetime.fromtimestamp(requested, timezone.utc),
+        status, json.loads(note) if note else None, tin, tout,
+    )
 
 
 class State:
@@ -89,6 +136,14 @@ class State:
     def prune_events(self, before: datetime) -> None:
         self._db.execute("DELETE FROM events WHERE ts<?", (before.timestamp(),))
 
+    def events_for(self, source: str, kinds: tuple[str, ...], since: datetime) -> list[tuple[str, datetime]]:
+        marks = ",".join("?" * len(kinds))
+        rows = self._db.execute(
+            f"SELECT kind, ts FROM events WHERE source=? AND kind IN ({marks}) AND ts>=? ORDER BY ts",
+            (source, *kinds, since.timestamp()),
+        )
+        return [(kind, datetime.fromtimestamp(ts, timezone.utc)) for kind, ts in rows]
+
     # findings
     def add_findings(self, findings: list[Finding], now: datetime) -> None:
         self._many(
@@ -102,6 +157,15 @@ class State:
             d = json.loads(body)
             d["samples"] = tuple(d["samples"])
             out.append(Finding(**d))
+        return out
+
+    def findings_for(self, source: str, since: datetime) -> list[tuple[datetime, Finding]]:
+        out = []
+        for ts, body in self._db.execute("SELECT ts, body FROM findings WHERE ts>=? ORDER BY id", (since.timestamp(),)):
+            d = json.loads(body)
+            if d["source"] == source:
+                d["samples"] = tuple(d["samples"])
+                out.append((datetime.fromtimestamp(ts, timezone.utc), Finding(**d)))
         return out
 
     def prune_findings(self, before: datetime) -> None:
@@ -146,3 +210,120 @@ class State:
         if rows:
             self._db.execute("DELETE FROM remainder WHERE id<=?", (rows[-1][0],))
         return out
+
+    # investigations: one row per request; a signature is requested at most once per cool-down
+    def request_investigation(
+        self, signature: str, kind: str, source: str, title: str, payload: dict, now: datetime,
+        cooldown_s: int, status: str = "pending",
+    ) -> int | None:
+        """Insert a request unless the signature has a row younger than the cool-down, whatever its status."""
+        recent = self._db.execute(
+            "SELECT 1 FROM investigations WHERE signature=? AND requested>?",
+            (signature, now.timestamp() - cooldown_s),
+        ).fetchone()
+        if recent:
+            return None
+        finished = None if status == "pending" else now.timestamp()
+        return self._db.execute(
+            "INSERT INTO investigations (signature, kind, source, title, payload, requested, finished, status) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (signature, kind, source, title, json.dumps(payload), now.timestamp(), finished, status),
+        ).lastrowid
+
+    def pending_investigations(self, kinds: tuple[str, ...]) -> list[Investigation]:
+        marks = ",".join("?" * len(kinds))
+        rows = self._db.execute(
+            f"SELECT {_INV_COLS} FROM investigations WHERE status='pending' AND kind IN ({marks}) ORDER BY id", kinds
+        )
+        return [_investigation(r) for r in rows]
+
+    def get_investigation(self, id: int) -> Investigation | None:
+        row = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE id=?", (id,)).fetchone()
+        return _investigation(row) if row else None
+
+    def start_investigation(self, id: int, now: datetime) -> None:
+        self._db.execute("UPDATE investigations SET started=? WHERE id=?", (now.timestamp(), id))
+
+    def finish_investigation(
+        self, id: int, status: str, now: datetime, note: dict | None = None, input_tokens: int = 0, output_tokens: int = 0
+    ) -> None:
+        self._db.execute(
+            "UPDATE investigations SET status=?, finished=?, note=?, input_tokens=?, output_tokens=? WHERE id=?",
+            (status, now.timestamp(), json.dumps(note) if note is not None else None, input_tokens, output_tokens, id),
+        )
+
+    def investigations_started(self, since: datetime) -> int:
+        return self._db.execute(
+            "SELECT COUNT(*) FROM investigations WHERE started>=?", (since.timestamp(),)
+        ).fetchone()[0]
+
+    def investigations_finished(self, since: datetime) -> list[Investigation]:
+        rows = self._db.execute(
+            f"SELECT {_INV_COLS} FROM investigations WHERE status!='pending' AND finished>=? ORDER BY id",
+            (since.timestamp(),),
+        )
+        return [_investigation(r) for r in rows]
+
+    def prune_investigations(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM investigations WHERE requested<?", (before.timestamp(),))
+
+    # cluster history: one row per cluster per digest day, with the model's verdict when there was one
+    def add_cluster_history(self, day: str, rows: list[tuple[str, str, str, int, str | None, str | None, bool | None]]) -> None:
+        """rows: (cluster_id, source, template, count, category, severity, suspicious)."""
+        self._many(
+            "INSERT INTO cluster_history (cluster_id, day, source, template, count, category, severity, suspicious) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(cluster_id, day) DO UPDATE SET count=count+excluded.count, "
+            "category=excluded.category, severity=excluded.severity, suspicious=excluded.suspicious",
+            [(cid, day, src, tpl, n, cat, sev, None if sus is None else int(sus)) for cid, src, tpl, n, cat, sev, sus in rows],
+        )
+
+    def cluster_known(self, cluster_id: str) -> tuple[str, str] | None:
+        row = self._db.execute(
+            "SELECT source, template FROM cluster_history WHERE cluster_id=? ORDER BY day DESC LIMIT 1", (cluster_id,)
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def cluster_history(self, cluster_id: str, digests: int) -> list[HistoryRow]:
+        rows = self._db.execute(
+            "SELECT day, count, category, severity, suspicious FROM cluster_history WHERE cluster_id=? "
+            "ORDER BY day DESC LIMIT ?",
+            (cluster_id, digests),
+        )
+        return [HistoryRow(d, n, c, s, None if sus is None else bool(sus)) for d, n, c, s, sus in rows]
+
+    def prune_cluster_history(self, before_day: str) -> None:
+        self._db.execute("DELETE FROM cluster_history WHERE day<?", (before_day,))
+
+    # token usage, one row per model call
+    def add_usage(self, now: datetime, purpose: str, model: str, usage: dict, audit: str) -> None:
+        def n(key: str) -> int:
+            v = usage.get(key) if isinstance(usage, dict) else None
+            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+        self._db.execute(
+            "INSERT INTO usage (ts, purpose, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, audit) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (now.timestamp(), purpose, model, n("input_tokens"), n("output_tokens"),
+             n("cache_read_input_tokens"), n("cache_creation_input_tokens"), audit),
+        )
+
+    def usage_totals(self, purpose: str, since: datetime) -> tuple[int, int]:
+        """(input tokens including cache reads and writes, output tokens) since a time."""
+        row = self._db.execute(
+            "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens), 0), "
+            "COALESCE(SUM(output_tokens), 0) FROM usage WHERE purpose=? AND ts>=?",
+            (purpose, since.timestamp()),
+        ).fetchone()
+        return row[0], row[1]
+
+    def usage_summary(self, since: datetime) -> dict[str, tuple[int, int, int]]:
+        """purpose -> (model calls, input tokens including cache, output tokens) since a time."""
+        rows = self._db.execute(
+            "SELECT purpose, COUNT(*), SUM(input_tokens + cache_read_tokens + cache_write_tokens), SUM(output_tokens) "
+            "FROM usage WHERE ts>=? GROUP BY purpose ORDER BY purpose",
+            (since.timestamp(),),
+        )
+        return {p: (calls, tin, tout) for p, calls, tin, tout in rows}
+
+    def prune_usage(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM usage WHERE ts<?", (before.timestamp(),))

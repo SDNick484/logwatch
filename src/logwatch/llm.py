@@ -1,16 +1,20 @@
-"""Tool-less classification of log clusters.
+"""Model calls: the tool-less Tier 2 classifier, and the investigator's tool-use loop.
 
-The model gets text in and must return JSON out. It has no tools, and nothing it
-returns triggers an action: output is validated against a fixed schema and
-otherwise discarded.
+Tier 2: the model gets text in and must return JSON out. It has no tools, and nothing it
+returns triggers an action: output is validated against a fixed schema and otherwise
+discarded.
+
+The investigator loop (`run_tool_loop`) is raw httpx on purpose: the tools it may call
+are the fixed, read-only registry in tools.py, and the caller executes them. Nothing the
+model returns is executed except a lookup in that registry.
 """
 from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 import httpx
 
@@ -56,6 +60,11 @@ class AnthropicClient:
         self._key = api_key
         self._model = model
         self._http = http_client or httpx.Client(timeout=60.0)
+        self._usage: list[dict] = []
+
+    @property
+    def model(self) -> str:
+        return self._model
 
     def complete(self, system: str, user: str) -> str:
         resp = self._http.post(
@@ -69,9 +78,17 @@ class AnthropicClient:
             },
         )
         resp.raise_for_status()
-        if resp.json().get("stop_reason") == "max_tokens":
+        data = resp.json()
+        if isinstance(data.get("usage"), dict):
+            self._usage.append(data["usage"])  # recorded even when the reply is truncated: it was billed
+        if data.get("stop_reason") == "max_tokens":
             raise ResponseTruncated()
-        return "".join(b.get("text", "") for b in resp.json().get("content", []) if b.get("type") == "text")
+        return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+
+    def take_usage(self) -> list[dict]:
+        """The `usage` objects of the calls since the last take, oldest first."""
+        out, self._usage = self._usage, []
+        return out
 
 
 @dataclass(frozen=True)
@@ -136,7 +153,12 @@ def _parse(raw: str, ids: list[str]) -> list[Classification] | None:
     return [by_id[i] for i in ids]
 
 
-def _classify_batch(clusters: list[Cluster], client: LLMClient, audit_dir: Path) -> list[Classification] | None:
+UsageSink = list  # of (usage dict, audit file name)
+
+
+def _classify_batch(
+    clusters: list[Cluster], client: LLMClient, audit_dir: Path, usage_sink: UsageSink | None = None
+) -> list[Classification] | None:
     system, user = build_request(clusters)
     raw: str | None = None
     error: str | None = None
@@ -151,17 +173,27 @@ def _classify_batch(clusters: list[Cluster], client: LLMClient, audit_dir: Path)
         except Exception as e:  # noqa: BLE001 - any client failure means "no classification"
             error = type(e).__name__
     result = _parse(raw, [c.id for c in clusters]) if raw is not None else None
-    (audit_dir / f"{time.time_ns()}.json").write_text(
-        json.dumps({"system": system, "user": user, "response": raw, "error": error, "ok": result is not None}, indent=1)
-    )
+    take = getattr(client, "take_usage", None)
+    usage = take() if callable(take) else []
+    audit = audit_dir / f"{time.time_ns()}.json"
+    record = {"system": system, "user": user, "response": raw, "error": error, "ok": result is not None}
+    if usage:
+        record["usage"] = usage
+    audit.write_text(json.dumps(record, indent=1))
+    if usage_sink is not None:
+        usage_sink += [(u, audit.name) for u in usage]
     return result
 
 
-def classify(clusters: list[Cluster], client: LLMClient, audit_dir: Path) -> list[Classification] | None:
+def classify(
+    clusters: list[Cluster], client: LLMClient, audit_dir: Path, usage_sink: UsageSink | None = None
+) -> list[Classification] | None:
     """Classify clusters in batches.
 
     Returns the classifications that came back valid, in input order. A cluster whose
-    batch failed is simply absent. None means no batch succeeded.
+    batch failed is simply absent. None means no batch succeeded. When the client reports
+    token usage (`take_usage`), each call's usage and its audit file name are appended to
+    `usage_sink`.
     """
     if not clusters:
         return []
@@ -170,8 +202,186 @@ def classify(clusters: list[Cluster], client: LLMClient, audit_dir: Path) -> lis
     out: list[Classification] = []
     any_ok = False
     for i in range(0, len(clusters), BATCH_SIZE):
-        result = _classify_batch(clusters[i : i + BATCH_SIZE], client, audit_dir)
+        result = _classify_batch(clusters[i : i + BATCH_SIZE], client, audit_dir, usage_sink)
         if result is not None:
             any_ok = True
             out += result
     return out if any_ok else None
+
+
+# -- the investigator's tool-use loop -------------------------------------------------
+
+MAX_TOKENS = 4096
+MIN_REPLY_TOKENS = 1024  # below this, a reply would likely be cut off: stop instead of paying for the input
+NUDGE = "Call submit_note now with what you have found. Use confidence low if the evidence is thin."
+
+
+class ToolClient(Protocol):
+    """Posts one Messages API request body and returns the decoded response."""
+
+    def create(self, body: dict, timeout: float) -> dict: ...
+
+
+class AnthropicToolClient:
+    """Raw-httpx Messages API client for the investigator. The caller builds the body."""
+
+    def __init__(self, base_url: str, api_key: str, http_client: httpx.Client | None = None):
+        self._url = base_url.rstrip("/") + "/v1/messages"
+        self._key = api_key
+        self._http = http_client or httpx.Client(timeout=60.0)
+
+    def create(self, body: dict, timeout: float) -> dict:
+        resp = self._http.post(
+            self._url,
+            headers={"x-api-key": self._key, "anthropic-version": "2023-06-01"},
+            json=body,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+@dataclass(frozen=True)
+class LoopLimits:
+    max_turns: int
+    max_seconds: float
+    max_input_tokens: int
+    max_output_tokens: int
+
+
+@dataclass
+class LoopOutcome:
+    note: dict | None  # the submit_note input, unvalidated; None when the loop ended without one
+    reason: str  # "note", or why there is no note
+    input_tokens: int = 0  # including cache reads and writes
+    output_tokens: int = 0
+    exchanges: list[dict] = field(default_factory=list)  # every request body and response, for the audit
+
+
+def input_tokens_of(usage: Any) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    return sum(v for k in keys if isinstance(v := usage.get(k), int) and not isinstance(v, bool) and v > 0)
+
+
+def output_tokens_of(usage: Any) -> int:
+    v = usage.get("output_tokens") if isinstance(usage, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+
+def _well_formed(resp: Any) -> bool:
+    return (
+        isinstance(resp, dict)
+        and isinstance(resp.get("content"), list)
+        and all(isinstance(b, dict) and isinstance(b.get("type"), str) for b in resp["content"])
+    )
+
+
+def run_tool_loop(
+    client: ToolClient,
+    *,
+    model: str,
+    effort: str,
+    system: str,
+    tools: list[dict],
+    first_message: str,
+    execute: Callable[[str, Any], tuple[str, bool]],
+    limits: LoopLimits,
+    on_usage: Callable[[dict], None] = lambda usage: None,
+    clock: Callable[[], float] = time.monotonic,
+    note_tool: str = "submit_note",
+) -> LoopOutcome:
+    """Run the model with tools until it calls `note_tool`, or a limit or failure ends it.
+
+    `execute(name, input)` runs one tool and returns (content, is_error); it must never
+    raise. Each response's content is appended to the conversation unchanged (thinking
+    blocks included), followed by one user message with a tool_result for every tool_use.
+    """
+    start = clock()
+    messages: list[dict] = [{"role": "user", "content": first_message}]
+    out = LoopOutcome(note=None, reason="max_turns")
+    nudged = False
+    for _ in range(limits.max_turns):
+        remaining = limits.max_seconds - (clock() - start)
+        if remaining <= 0:
+            out.reason = "max_seconds"
+            return out
+        # Each reply may use at most what is left of the output cap, so the cap is hard.
+        left = limits.max_output_tokens - out.output_tokens
+        if left < MIN_REPLY_TOKENS:
+            out.reason = "output_cap"
+            return out
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": min(MAX_TOKENS, left),
+            "system": system,
+            "tools": tools,
+            "messages": messages,
+        }
+        if effort:
+            body["output_config"] = {"effort": effort}
+        estimate = len(json.dumps(body)) // 3 + 1  # conservative: about 3 characters per token
+        if out.input_tokens + estimate > limits.max_input_tokens:
+            out.reason = "input_cap"
+            return out
+
+        request = json.loads(json.dumps(body))  # a snapshot: messages keep growing after this call
+        resp: Any = None
+        error: str | None = None
+        for _attempt in range(2):  # one retry, on transport errors only
+            try:
+                resp = client.create(body, timeout=max(1.0, limits.max_seconds - (clock() - start)))
+                error = None
+                break
+            except httpx.TransportError as e:
+                error = type(e).__name__
+            except Exception as e:  # noqa: BLE001 - any other failure means "no note"
+                error = type(e).__name__
+                break
+        out.exchanges.append({"request": request, "response": resp, "error": error})
+        if error is not None:
+            out.reason = f"error:{error}"
+            return out
+        if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
+            out.input_tokens += input_tokens_of(resp["usage"])
+            out.output_tokens += output_tokens_of(resp["usage"])
+            on_usage(resp["usage"])
+        if not _well_formed(resp):
+            out.reason = "malformed_response"
+            return out
+
+        stop = resp.get("stop_reason")
+        content = resp["content"]
+        messages.append({"role": "assistant", "content": content})
+        if stop == "tool_use":
+            uses = [b for b in content if b["type"] == "tool_use"]
+            if not uses:
+                out.reason = "malformed_response"
+                return out
+            results: list[dict] = []
+            note: dict | None = None
+            for block in uses:
+                name, args, use_id = block.get("name"), block.get("input"), block.get("id")
+                if name == note_tool:
+                    if note is None and isinstance(args, dict):
+                        note = args
+                    results.append({"type": "tool_result", "tool_use_id": use_id, "content": "Note received."})
+                    continue
+                text, is_error = execute(str(name), args)
+                result: dict[str, Any] = {"type": "tool_result", "tool_use_id": use_id, "content": text}
+                if is_error:
+                    result["is_error"] = True
+                results.append(result)
+            out.exchanges[-1]["tool_results"] = results
+            if note is not None:
+                out.note, out.reason = note, "note"
+                return out
+            messages.append({"role": "user", "content": results})
+        elif stop == "end_turn" and not nudged:
+            nudged = True
+            messages.append({"role": "user", "content": NUDGE})
+        else:
+            out.reason = "end_turn" if stop == "end_turn" else f"stop:{stop}"
+            return out
+    return out

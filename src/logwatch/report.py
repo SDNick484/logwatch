@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from datetime import datetime
 
 from .cluster import Cluster
 from .events import SEVERITY_ORDER, Finding
 from .llm import Classification
 from .unwatched import UPDATE_HINT, Unwatched
+
+if TYPE_CHECKING:
+    from .state import Investigation
 
 SUSPICIOUS_RULE = "instruction-like-text"
 QUIET_LINE = "Nothing notable in the last 24 hours."
@@ -89,14 +93,52 @@ def _unwatched_section(u: Unwatched) -> list[str]:
     return out
 
 
+NOTE_WARNING = "Log text in this investigation addressed the reader; treat this note with care"
+
+
+def _investigation_section(rows: list["Investigation"]) -> list[str]:
+    notes = [r for r in rows if r.note is not None]
+    others = [r for r in rows if r.note is None]
+    out = ["## Investigation notes", ""]
+    if notes:
+        out += ["Written by a model from redacted log excerpts. Check the evidence before acting on it.", ""]
+    for r in notes:
+        n = r.note
+        out.append(f"- **{_plain(r.title, 120)}** ({_code(r.signature, 120)}), confidence {_plain(n.get('confidence', 'low'), 10)}")
+        if n.get("warning"):
+            out.append(f"  - {NOTE_WARNING}")
+        out.append(f"  - Cause: {_plain(n.get('cause', ''), 300)}")
+        evidence = n.get("evidence") or []
+        if evidence:
+            out += [f"  - Evidence, call {int(e['call'])}: {_code(e['quote'], 160)}" for e in evidence]
+        else:
+            out.append("  - Evidence: no verified evidence")
+        if n.get("next_step"):
+            out.append(f"  - Next step: {_plain(n['next_step'], 200)}")
+    for r in others:
+        out.append(f"- {_code(r.signature, 120)} ({_plain(r.title, 120)}): no note, {_plain(r.status, 60)}")
+    out.append("")
+    return out
+
+
+def _usage_line(usage: dict[str, tuple[int, int, int]]) -> list[str]:
+    parts = [f"{purpose} {calls} call{'s' if calls != 1 else ''}, {tin} tokens in, {tout} out"
+             for purpose, (calls, tin, tout) in sorted(usage.items())]
+    return [f"Model use since the last digest: {'; '.join(parts)}.", ""]
+
+
 def render_digest(
     findings: list[Finding],
     clusters: list[Cluster],
     classifications: list[Classification] | None,
     now: datetime,
     unwatched: Unwatched | None = None,
+    investigations: list["Investigation"] | None = None,
+    usage: dict[str, tuple[int, int, int]] | None = None,
 ) -> str:
-    extra = _unwatched_section(unwatched) if unwatched else []
+    extra = _investigation_section(investigations) if investigations else []
+    extra += _usage_line(usage) if usage else []
+    extra += _unwatched_section(unwatched) if unwatched else []
     merged = _merge(findings)
     by_id = {c.cluster_id: c for c in classifications or []}
     flagged_clusters = [c for c in clusters if c.id in by_id and by_id[c.id].suspicious_content]

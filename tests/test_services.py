@@ -241,3 +241,43 @@ def test_openrc_probe_oom_counter(tmp_path):
 def test_openrc_probe_oom_file_missing(tmp_path):
     probe = OpenRCProbe(run=lambda argv: (0, ""), memory_events_path=str(tmp_path / "nope"))
     assert probe.oom_victims(T0) == []
+
+
+# -- investigation requests ------------------------------------------------------------
+
+from dataclasses import replace  # noqa: E402
+
+from logwatch.config import InvestigatorConfig  # noqa: E402
+
+ON = InvestigatorConfig(enabled=True, base_url="http://x", api_key_env="K")
+CTR = Source("proxy", None, "proxy-ctr", (), None)
+
+
+def requested(state):
+    return [(i.signature, i.title) for i in state.pending_investigations(("tier1",))]
+
+
+def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):
+    script = [svc("started", 10)] + [svc("crashed"), svc("started", 11)] * 3
+    state, sent = run(tmp_path, replace(cfg(APP), investigator=ON), script, step_s=60)
+    assert ("Restart loop: app", "high") in sent and ("Service down: app", "high") in sent
+    assert requested(state) == [("tier1:app", "Service down: app")]
+
+
+def test_container_down_and_named_oom_request_investigations(tmp_path):
+    state, _ = run(tmp_path, replace(cfg(APP, CTR), investigator=ON),
+                   [{"containers": {"proxy-ctr": False}, "oom": ["app-svc", "unrelated"]}])
+    assert requested(state) == [("tier1:proxy", "Container down: proxy"), ("tier1:app", "OOM kill: app")]
+
+
+def test_low_and_medium_alerts_request_nothing(tmp_path):
+    quiet = Source("app", "app-svc", None, (LogFile("/var/log/app.log", "plain"),), 5)
+    state, sent = run(tmp_path, replace(cfg(quiet), investigator=ON), [svc("unknown"), svc("started", 1)],
+                      mtime=lambda p: T0.timestamp() - 3600)
+    assert ("Log gone quiet: app", "medium") in sent
+    assert requested(state) == []
+
+
+def test_disabled_block_requests_nothing(tmp_path):
+    state, _ = run(tmp_path, replace(cfg(APP), investigator=InvestigatorConfig(enabled=False)), [svc("crashed")])
+    assert requested(state) == []

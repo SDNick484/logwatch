@@ -98,3 +98,62 @@ def test_not_watched_accepts_names_and_absolute_paths(tmp_path):
 def test_not_watched_rejects_bad_entries(tmp_path, bad):
     with pytest.raises(ConfigError, match="not_watched"):
         load_config(_write(tmp_path, lambda d: d.update(not_watched=bad)))
+
+
+# -- investigator ----------------------------------------------------------------------
+
+def _example_investigator():
+    """The commented-out block in config.example.yaml, uncommented."""
+    lines, on = [], False
+    for line in EXAMPLE.read_text().splitlines():
+        if line.startswith("# investigator:"):
+            on = True
+        elif on and not line.startswith("#   "):
+            break
+        if on:
+            lines.append(line[2:])
+    return yaml.safe_load("\n".join(lines))["investigator"]
+
+
+def test_investigator_absent_means_disabled():
+    assert load_config(EXAMPLE).investigator is None
+
+
+def test_example_investigator_block_matches_the_defaults(tmp_path):
+    from logwatch.config import InvestigatorConfig
+
+    block = _example_investigator()
+    cfg = load_config(_write(tmp_path, lambda d: d.update(investigator=block))).investigator
+    assert cfg == InvestigatorConfig(enabled=True, base_url="https://api.anthropic.com", api_key_env="LOGWATCH_INVESTIGATOR_API_KEY")
+    assert (cfg.model, cfg.effort, cfg.cooldown_s, cfg.max_per_day, cfg.max_turns, cfg.max_seconds) == (
+        "claude-sonnet-5-5", "medium", 86400, 5, 6, 90)
+    assert (cfg.max_input_tokens, cfg.max_output_tokens, cfg.daily_input_tokens, cfg.daily_output_tokens) == (60000, 8000, 300000, 40000)
+    assert (cfg.max_tool_result_chars, cfg.context_bytes) == (6000, 1048576)
+
+
+def test_investigator_disabled_needs_nothing_else(tmp_path):
+    cfg = load_config(_write(tmp_path, lambda d: d.update(investigator={"enabled": False})))
+    assert cfg.investigator.enabled is False
+
+
+@pytest.mark.parametrize("block,match", [
+    ({"enabled": True, "api_key_env": "K"}, "base_url"),
+    ({"enabled": True, "base_url": "https://x"}, "api_key_env"),
+    ({"enabled": True, "base_url": "https://x", "api_key_env": "sk-ant-the actual key"}, "api_key_env"),
+    ({"enabled": "yes"}, "enabled"),
+    ({"enabled": False, "max_turns": 0}, "max_turns"),
+    ({"enabled": False, "max_seconds": "90"}, "max_seconds"),
+    ({"enabled": False, "effort": "extreme"}, "effort"),
+    ({"enabled": False, "max_turn": 6}, "unknown"),
+    (["enabled"], "mapping"),
+])
+def test_investigator_validation(tmp_path, block, match):
+    with pytest.raises(ConfigError, match=match):
+        load_config(_write(tmp_path, lambda d: d.update(investigator=block)))
+
+
+def test_investigator_empty_effort_sends_nothing(tmp_path):
+    for effort in ("", None):
+        block = {"enabled": True, "base_url": "https://x/", "api_key_env": "K", "effort": effort}
+        cfg = load_config(_write(tmp_path, lambda d: d.update(investigator=block))).investigator
+        assert cfg.effort == "" and cfg.base_url == "https://x"
