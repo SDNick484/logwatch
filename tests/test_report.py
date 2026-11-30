@@ -85,3 +85,15 @@ def test_partly_classified_is_not_quiet_and_says_so():
     assert "Nothing notable" not in out
     assert "Model classification unavailable for 1 of 2 clusters" in out
     assert "KeyError: <*>" in out and "Timing lines" in out
+
+
+def test_unwatched_section_on_a_quiet_day_escapes_names():
+    from logwatch.config import LogFile
+    from logwatch.unwatched import NewLog, NewService, Unwatched
+
+    u = Unwatched((NewService("vigil", ()),), (NewLog("app", "/var/log/a`b|c.log", "plain"),))
+    out = render_digest([], [], [], NOW, u)
+    assert "Nothing notable" in out and "## Not watched yet" in out
+    assert "`vigil` (no log file found)" in out
+    assert "a'b\\|c.log" in out
+    assert render_digest([], [], [], NOW, Unwatched()) == render_digest([], [], [], NOW)

@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
+import json
+
 import httpx
 
 from .cloudflare import fetch_access_events
@@ -26,8 +28,10 @@ from .rules import RuleSet
 from .services import OpenRCProbe, ServiceProbe, tier1_cycle
 from .state import State
 from .tail import read_new
+from .unwatched import UPDATE_HINT, Unwatched, find_unwatched
 
 CfFetch = Callable[[datetime], list[Event]]
+Scan = Callable[[], Unwatched]
 CF_ALERT = "src:cloudflare-access:unreadable"
 
 
@@ -70,8 +74,31 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
     return remainder
 
 
-def digest_cycle(config: Config, state: State, client: LLMClient | None, now: datetime) -> Path:
-    """Write the digest report and enqueue one notification. Returns the report path."""
+def _scan_unwatched(scan: Scan | None) -> Unwatched | None:
+    if scan is None:
+        return None
+    try:
+        return scan()
+    except OSError as e:  # the scan is a convenience; it must never cost the digest
+        print(f"logwatch: could not look for unwatched services: {e}", file=sys.stderr)
+        return None
+
+
+def _nudge_unwatched(state: State, unwatched: Unwatched) -> None:
+    """One notification per newly unwatched service or log, not one per day."""
+    keys = unwatched.keys()
+    told = set(json.loads(state.get_kv("unwatched:notified") or "[]"))
+    fresh = [label for key, label in zip(keys, unwatched.labels()) if key not in told]
+    if fresh:
+        shown = ", ".join(fresh[:5]) + (f" and {len(fresh) - 5} more" if len(fresh) > 5 else "")
+        enqueue(state, "Not watched yet", f"{shown}. To add them, run as root: {UPDATE_HINT}", "low")
+    state.set_kv("unwatched:notified", json.dumps(sorted(keys)))  # forget what was added or ignored
+
+
+def digest_cycle(
+    config: Config, state: State, client: LLMClient | None, now: datetime, scan: Scan | None = None
+) -> Path:
+    """Write the digest report and enqueue its notification. Returns the report path."""
     last = state.get_kv("digest:last")
     since = datetime.fromisoformat(last) if last else now - timedelta(hours=24)
     findings = state.findings_since(since)
@@ -86,11 +113,14 @@ def digest_cycle(config: Config, state: State, client: LLMClient | None, now: da
     report_dir = Path(config.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     path = report_dir / f"digest-{now.date().isoformat()}.md"
-    path.write_text(render_digest(findings, clusters, classifications, now))
+    unwatched = _scan_unwatched(scan)
+    path.write_text(render_digest(findings, clusters, classifications, now, unwatched))
 
     severity, counts = summarize(findings, clusters, classifications)
     note = "" if classifications is not None else " Model classification was unavailable."
     enqueue(state, "Daily digest", f"{counts}{note} Report: {path}", severity)
+    if unwatched is not None:
+        _nudge_unwatched(state, unwatched)
     state.set_kv("digest:last", now.isoformat())
     state.prune_findings(now - timedelta(days=7))
     return path
@@ -109,6 +139,7 @@ class Runtime:
     client: LLMClient | None
     rules: RuleSet
     cf_fetch: CfFetch | None
+    scan: Scan | None = None
 
 
 def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtime:
@@ -137,6 +168,7 @@ def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtim
         client=client,
         rules=RuleSet.load(Path(config.rules_path)),
         cf_fetch=cf_fetch,
+        scan=lambda: find_unwatched(config),
     )
 
 
@@ -171,7 +203,7 @@ def run_forever(config: Config) -> None:
         due = digest_due(local, datetime.fromisoformat(stored) if stored else None, config.digest_time)
         if due and mono - last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
             last_digest_try = mono
-            _safe("digest", lambda: digest_cycle(config, state, rt.client, local))
+            _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan))
         _safe("notify", lambda: flush(state, rt.notifier))
         stop.wait(5)
     state.close()

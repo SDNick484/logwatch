@@ -138,6 +138,34 @@ reach Home Assistant. `supervise-daemon` restarts it up to 5 times in 5 minutes.
 errors go to `/var/log/logwatch/error.log`, which the example config declares as a source,
 so a failing cycle shows up in the next digest as a traceback finding.
 
+## Adding new apps and log files
+
+Each morning's digest lists running services and log files that the config does not
+cover yet, under "Not watched yet". The first time an item shows up you also get one
+low notification; it is not repeated while the item stays unwatched.
+
+logwatch finds them without any extra rights: it reads the same OpenRC records as
+`suggest-config`, and lists `*.log` files in the directories of logs you already declared
+(app directories only, never `/var/log` itself).
+
+To add them (root):
+
+```sh
+sh /opt/logwatch/src/deploy/update-sources.sh --dry-run   # list them, change nothing
+sh /opt/logwatch/src/deploy/update-sources.sh
+```
+
+For each item it shows the entry and asks: **y** adds it, **n** asks again next time,
+**i** adds it to `not_watched:` in the config so it is never offered again. It then shows
+the full diff and asks before writing. The old config is kept as
+`config.yaml.bak-<date>-<time>`. Then it offers a read-only ACL for each new log file that
+logwatch cannot read, runs `check-config` as the logwatch user, and asks before
+restarting the service.
+
+It edits the config as text, so your comments and layout stay. If the layout is one it
+cannot edit safely (flow style such as `sources: [...]`), it writes nothing and prints the
+entries to paste by hand.
+
 ## Where things are
 
 | What | Where |

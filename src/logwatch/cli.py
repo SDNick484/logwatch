@@ -15,6 +15,7 @@ from .runner import build_runtime, collect_cycle, digest_cycle, run_forever
 from .services import tier1_cycle
 from .state import State
 from .suggest import render_config, suggest_sources
+from .update import run_update
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -36,6 +37,12 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--initd-dir", default="/etc/init.d")
     l = sub.add_parser("list-logs", help="print every log path declared in a config, one per line")
     l.add_argument("config")
+    u = sub.add_parser("update-config", help="add running services and new log files to a config, asking first")
+    u.add_argument("config")
+    u.add_argument("--dry-run", action="store_true", help="list what is not watched; ask nothing, write nothing")
+    u.add_argument("--added-logs", metavar="FILE", help="write the log paths that were added to FILE, one per line")
+    u.add_argument("--run-dir", default="/run/openrc")
+    u.add_argument("--initd-dir", default="/etc/init.d")
     return p
 
 
@@ -75,7 +82,7 @@ def _once(cycle: str, path: str) -> int:
         remainder = collect_cycle(config, state, rt.rules, now, rt.cf_fetch)
         print(f"collected; {len(remainder)} unmatched lines held for the digest")
     else:
-        print(f"digest written to {digest_cycle(config, state, rt.client, datetime.now().astimezone())}")
+        print(f"digest written to {digest_cycle(config, state, rt.client, datetime.now().astimezone(), rt.scan)}")
     delivered = flush(state, rt.notifier)
     print(f"{delivered} notifications delivered, {len(state.outbox_pending())} still queued, {len(state.open_alerts())} alerts open")
     state.close()
@@ -98,6 +105,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "suggest-config":
             print(render_config(suggest_sources(Path(args.run_dir), Path(args.initd_dir), args.all)), end="")
             return 0
+        if args.command == "update-config":
+            return run_update(
+                Path(args.config),
+                dry_run=args.dry_run,
+                added_logs=Path(args.added_logs) if args.added_logs else None,
+                run_dir=Path(args.run_dir),
+                initd_dir=Path(args.initd_dir),
+            )
         if args.command == "list-logs":
             for src in load_config(Path(args.config)).sources:
                 for lf in src.logs:

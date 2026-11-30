@@ -186,3 +186,55 @@ def test_digest_due():
     assert digest_due(at(9), at(7, 1), "07:00") is False
     assert digest_due(at(9), at(7, 1, d=1), "07:00") is True
     assert digest_due(at(6), at(7, 1, d=1), "07:00") is False
+
+
+# -- unwatched services and logs ------------------------------------------------------
+
+from logwatch.unwatched import NewLog, NewService, Unwatched  # noqa: E402
+
+NEW = Unwatched(services=(NewService("woodshed", (LogFile("/var/log/woodshed.log", "combined"),)),))
+
+
+def test_unwatched_listed_in_digest_and_notified_once(tmp_path):
+    config, state = setup(tmp_path, "app")
+    text = digest_cycle(config, state, None, NOW, scan=lambda: NEW).read_text()
+    assert "## Not watched yet" in text and "`woodshed`" in text and "update-sources.sh" in text
+    assert titles(state) == ["Daily digest", "Not watched yet"]
+    assert "woodshed" in state.outbox_pending()[1][2]
+    for id, *_ in state.outbox_pending():
+        state.outbox_done(id)
+    text = digest_cycle(config, state, None, NOW + timedelta(days=1), scan=lambda: NEW).read_text()
+    assert "## Not watched yet" in text  # still listed in the report
+    assert titles(state) == ["Daily digest"]  # but not notified again
+
+
+def test_only_the_new_item_is_notified(tmp_path):
+    config, state = setup(tmp_path, "app")
+    digest_cycle(config, state, None, NOW, scan=lambda: NEW)
+    more = Unwatched(NEW.services, (NewLog("app", "/var/log/app/x.log", "plain"),))
+    for id, *_ in state.outbox_pending():
+        state.outbox_done(id)
+    digest_cycle(config, state, None, NOW + timedelta(days=1), scan=lambda: more)
+    assert titles(state) == ["Daily digest", "Not watched yet"]
+    body = state.outbox_pending()[1][2]
+    assert "/var/log/app/x.log" in body and "woodshed" not in body
+
+
+def test_item_that_comes_back_is_notified_again(tmp_path):
+    config, state = setup(tmp_path, "app")
+    digest_cycle(config, state, None, NOW, scan=lambda: NEW)
+    digest_cycle(config, state, None, NOW + timedelta(days=1), scan=lambda: Unwatched())
+    for id, *_ in state.outbox_pending():
+        state.outbox_done(id)
+    digest_cycle(config, state, None, NOW + timedelta(days=2), scan=lambda: NEW)
+    assert "Not watched yet" in titles(state)
+
+
+def test_failing_scan_does_not_cost_the_digest(tmp_path):
+    config, state = setup(tmp_path, "app")
+
+    def boom():
+        raise PermissionError(13, "Permission denied")
+
+    text = digest_cycle(config, state, None, NOW, scan=boom).read_text()
+    assert "Not watched yet" not in text and titles(state) == ["Daily digest"]
