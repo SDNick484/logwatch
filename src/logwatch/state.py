@@ -45,7 +45,7 @@ class Cursor:
 class Investigation:
     id: int
     signature: str
-    kind: str  # tier1, finding, or cluster
+    kind: str  # tier1, finding, cluster, or manual (asked for by hand with `logwatch investigate`)
     source: str
     title: str
     payload: dict
@@ -77,9 +77,13 @@ def _investigation(row: tuple) -> Investigation:
 
 
 class State:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, busy_timeout_s: float = 5.0):
+        """busy_timeout_s: how long a statement waits for the other process's write lock.
+
+        The service and a hand-run `logwatch investigate` share the file; the CLI asks for more.
+        """
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(db_path), isolation_level=None)
+        self._db = sqlite3.connect(str(db_path), isolation_level=None, timeout=busy_timeout_s)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(_SCHEMA)
 
@@ -229,6 +233,25 @@ class State:
             "VALUES (?,?,?,?,?,?,?,?)",
             (signature, kind, source, title, json.dumps(payload), now.timestamp(), finished, status),
         ).lastrowid
+
+    def add_manual_investigation(self, signature: str, source: str, title: str, payload: dict, now: datetime) -> int:
+        """Insert a request the owner made by hand. The cool-down does not apply; the caps still do.
+
+        Kind manual is never picked up by the service loop (it asks for tier1, finding, or cluster).
+        """
+        return self._db.execute(
+            "INSERT INTO investigations (signature, kind, source, title, payload, requested, status) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (signature, "manual", source, title, json.dumps(payload), now.timestamp(), "pending"),
+        ).lastrowid
+
+    def cluster_investigation_payload(self, cluster_id: str) -> dict | None:
+        """The payload of the newest queued investigation of a cluster: its template, count, and kept samples."""
+        row = self._db.execute(
+            "SELECT payload FROM investigations WHERE kind='cluster' AND signature=? ORDER BY id DESC LIMIT 1",
+            (cluster_id,),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def pending_investigations(self, kinds: tuple[str, ...]) -> list[Investigation]:
         marks = ",".join("?" * len(kinds))

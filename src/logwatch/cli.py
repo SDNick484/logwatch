@@ -3,17 +3,23 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
+import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import ConfigError, load_config
+from .config import Config, ConfigError, load_config
 from .notify import flush
 from .replay import replay
 from .rules import RuleSet
-from .investigate import run_pending
+from .investigate import (
+    MAX_QUESTION, InvestigatorDeps, ManualError, check_question, check_target, enabled as investigator_enabled,
+    render_cli, run_manual, run_pending,
+)
+from .llm import AnthropicToolClient
 from .runner import build_runtime, collect_cycle, digest_cycle, run_forever
-from .services import tier1_cycle
+from .services import OpenRCProbe, tier1_cycle
 from .state import State
 from .suggest import render_config, suggest_sources
 from .update import run_update
@@ -44,6 +50,15 @@ def _parser() -> argparse.ArgumentParser:
     u.add_argument("--added-logs", metavar="FILE", help="write the log paths that were added to FILE, one per line")
     u.add_argument("--run-dir", default="/run/openrc")
     u.add_argument("--initd-dir", default="/etc/init.d")
+    i = sub.add_parser(
+        "investigate",
+        help="run the investigator once on a source or a cluster and print its note (run as the logwatch user)",
+    )
+    i.add_argument("config")
+    target = i.add_mutually_exclusive_group(required=True)
+    target.add_argument("--source", metavar="NAME", help="a source name from the config")
+    target.add_argument("--cluster", metavar="ID", help="a cluster id from a digest, like c0123abcd")
+    i.add_argument("--question", metavar="TEXT", help=f"what you want to know, at most {MAX_QUESTION} characters")
     return p
 
 
@@ -101,6 +116,66 @@ def _once(cycle: str, path: str) -> int:
     return 0
 
 
+def build_manual_deps(config: Config, api_key: str) -> InvestigatorDeps:
+    """The investigator's dependencies for a hand-run request. No notifier: nothing is sent."""
+    assert config.investigator is not None
+    return InvestigatorDeps(
+        client=AnthropicToolClient(config.investigator.base_url, api_key),
+        probe=OpenRCProbe(docker_api_url=config.docker_api_url),
+        rules=RuleSet.load(Path(config.rules_path)),
+    )
+
+
+def _investigate(args: argparse.Namespace) -> int:
+    """Exit 0 when a note was produced, 1 when the run ended without one, 2 on a usage or config error."""
+    if os.geteuid() == 0:
+        # Before anything is opened: root would create the database's -wal and -shm files as root
+        # (the service then cannot open them) and would read logs with more rights than the service has.
+        inner = shlex.join(["/opt/logwatch/venv/bin/logwatch", "investigate", args.config,
+                            *(["--source", args.source] if args.source else ["--cluster", args.cluster])])
+        print(
+            "logwatch: refusing to run investigate as root. Run it as the logwatch user with the service's "
+            "environment (the run_as_logwatch helper in deploy/install.md):\n"
+            f"  ( set -a; . /etc/conf.d/logwatch; set +a; su logwatch -s /bin/sh -c {shlex.quote(inner)} )",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        check_question(args.question)
+        config = load_config(Path(args.config))
+        if not investigator_enabled(config):
+            print("logwatch: the investigator is not enabled: add an investigator: block with enabled: true to the config", file=sys.stderr)
+            return 2
+        assert config.investigator is not None
+        key = os.environ.get(config.investigator.api_key_env)
+        if not key:
+            print(f"logwatch: environment variable {config.investigator.api_key_env} is not set (investigator key)", file=sys.stderr)
+            return 2
+        check_target(config, args.source, args.cluster)
+        deps = build_manual_deps(config, key)
+        # A longer busy timeout than the service's: it may be writing while this runs. Every State
+        # call is its own short transaction, and none is open during the model call.
+        state = State(Path(config.state_dir) / "logwatch.db", busy_timeout_s=10.0)
+        try:
+            inv, outcome = run_manual(
+                config, state, deps, datetime.now(timezone.utc),
+                source=args.source, cluster=args.cluster, question=args.question,
+            )
+        finally:
+            state.close()
+    except ManualError as e:
+        print(f"logwatch: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("logwatch: interrupted; the request is recorded as no_note:interrupted", file=sys.stderr)
+        return 1
+    except sqlite3.Error as e:
+        print(f"logwatch: state database: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    print(render_cli(inv, outcome))
+    return 0 if outcome.note is not None else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -112,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             run_forever(load_config(Path(args.config)))
             return 0
+        if args.command == "investigate":
+            return _investigate(args)
         if args.command == "once":
             return _once(args.cycle, args.config)
         if args.command == "suggest-config":

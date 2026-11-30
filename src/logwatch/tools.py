@@ -225,6 +225,15 @@ def _cluster(ctx: ToolContext, args: dict) -> tuple[str, str, str]:
     return cid, known[0], known[1]
 
 
+def open_alert_keys(state: State, src: Source) -> list[str]:
+    """Keys of the open alerts that belong to a source: its Tier 1 alerts and its unreadable logs."""
+    paths = {lf.path for lf in src.logs}
+    return [
+        key for key, _ in state.open_alerts()
+        if key.split(":")[1:2] == [src.name] or any(key == f"src:{p}:unreadable" for p in paths)
+    ]
+
+
 def _cut(line: str) -> str:
     return line[:MAX_LINE_CHARS]
 
@@ -299,11 +308,7 @@ def service_status(ctx: ToolContext, args: dict) -> Any:
     if src.docker:
         running = ctx.probe.container_running(src.docker)
         out["container"] = {"name": src.docker, "running": "unknown" if running is None else running}
-    paths = {lf.path for lf in src.logs}
-    out["open_alerts"] = [
-        key for key, _ in ctx.state.open_alerts()
-        if key.split(":")[1:2] == [src.name] or any(key == f"src:{p}:unreadable" for p in paths)
-    ]
+    out["open_alerts"] = open_alert_keys(ctx.state, src)
     return out
 
 
