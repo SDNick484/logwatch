@@ -298,6 +298,11 @@ git -C /opt/logwatch/src pull
 rc-service logwatch restart
 ```
 
+If `git pull` stops with "Your local changes to the following files would be overwritten"
+and lists files under `build/lib/`, run `git -C /opt/logwatch/src checkout -- build` and pull
+again. Older versions of the repository tracked pip's `build/` output by mistake, and each
+install rewrote it. This happens at most once; `build/` is ignored from then on.
+
 ## Uninstall (root)
 
 ```sh

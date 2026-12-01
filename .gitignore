@@ -5,3 +5,4 @@ __pycache__/
 .superpowers/
 *.env
 !*.env.example
+build/
