@@ -67,3 +67,18 @@ def test_dry_run_with_grant_shows_setfacl():
     r = run("--dry-run", "--grant-log-access", "--src", str(ROOT))
     assert r.returncode == 0, r.stderr
     assert "setfacl" in r.stdout
+
+
+def test_no_build_output_is_tracked():
+    # pip writes build/ into the checkout on every install. Tracked copies go stale, and when
+    # their timestamps match the sources (a fresh clone, git archive) setuptools installs them
+    # instead of src/.
+    import shutil
+
+    if shutil.which("git") is None or not (ROOT / ".git").exists():
+        import pytest
+
+        pytest.skip("not a git checkout")
+    tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "build"], capture_output=True, text=True, check=True)
+    assert tracked.stdout == ""
+    assert "build/" in (ROOT / ".gitignore").read_text().split()
