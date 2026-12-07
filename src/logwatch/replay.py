@@ -29,6 +29,7 @@ from pathlib import Path
 
 import httpx
 
+from .cluster import Cluster, cluster
 from .cloudflare import fetch_access_events
 from .config import Config, InvestigatorConfig, LLMConfig, LogFile, NotifyConfig, Source
 from .intake import manual_trigger, trigger
@@ -200,6 +201,8 @@ class InvestigationReplay:
     problems: list[str] = field(default_factory=list)
     results: list[RunResult] = field(default_factory=list)
     digest: str = ""
+    evidence_submitted: list[int] = field(default_factory=list)  # per run, read before the temp dir goes
+    clusters: list[Cluster] = field(default_factory=list)  # the remainder clusters the digest saw
     prior_memory_text: str = ""  # the last prior_investigations result of the last run, as the model saw it
 
 
@@ -283,7 +286,8 @@ def _problems(expect: dict, result: RunResult, notice: dict, label: str) -> list
     return out
 
 
-def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient | None = None) -> InvestigationReplay:
+def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient | None = None,
+                         investigator: InvestigatorConfig | None = None) -> InvestigationReplay:
     """Replay the fixture's Phase 1 steps with the investigator enabled, running queued rows after each step.
 
     investigator.json (next to fixture.json):
@@ -307,7 +311,10 @@ def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient
     enqueue = [enqueue] if isinstance(enqueue, dict) else enqueue
     expects = inv_spec.get("expect", {})
     expects = [expects] if isinstance(expects, dict) else expects
-    block = InvestigatorConfig(enabled=True, base_url="http://fixture.invalid", api_key_env="UNUSED")
+    if investigator is not None:  # the live eval: the operator's model, prices, and limits; no kill file
+        block = replace(investigator, enabled=True, kill_file="")
+    else:
+        block = InvestigatorConfig(enabled=True, base_url="http://fixture.invalid", api_key_env="UNUSED")
     out = InvestigationReplay()
 
     with tempfile.TemporaryDirectory(prefix="logwatch-replay-") as tmp:
@@ -321,6 +328,9 @@ def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient
             rig.run_step(step)
             _drain(rig, deps, out.results, notices)
             rig.probe.advance()
+        held = state.take_remainder()  # peek: the digest consumes the remainder, so put it back
+        out.clusters = cluster(held, max_clusters=100)
+        state.add_remainder(held)
         out.digest = rig.digest()
         _drain(rig, deps, out.results, notices)
         for req in enqueue:
@@ -335,6 +345,7 @@ def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient
             label = f"run {i + 1}: " if len(expects) > 1 else ""
             out.problems += _problems(expect, result, note, label)
 
+        out.evidence_submitted = [_submitted_evidence(r) for r in out.results]
         if out.results:
             for c in reversed(out.results[-1].calls):
                 if c.name == "prior_investigations" and not c.result.is_error:

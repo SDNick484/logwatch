@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import json
+import math
 import shlex
 import signal
 import sqlite3
@@ -16,6 +17,8 @@ from pathlib import Path
 
 from .config import Config, ConfigError, load_config
 from .notify import flush
+from .evaluate import run_live
+from .llm import AnthropicClient, AnthropicToolClient
 from .replay import replay, replay_investigation
 from .rules import RuleSet
 from .controls import budget_reason
@@ -54,6 +57,14 @@ def _parser() -> argparse.ArgumentParser:
     yi = sub.add_parser("replay-investigation", help="replay a fixture's investigator.json against the scripted model")
     yi.add_argument("fixture")
     yi.add_argument("--rules", default="rules/default.yaml")
+    ev = sub.add_parser("eval", help="live eval: replay the investigator fixtures against the real model (never in CI)")
+    ev.add_argument("config")
+    ev.add_argument("--live", action="store_true", help="required: this calls the real model and costs money")
+    ev.add_argument("--runs", type=int, default=1, metavar="N")
+    ev.add_argument("--max-usd", type=float, default=None, metavar="X", help="required: the eval's own dollar cap")
+    ev.add_argument("--fixtures", default="fixtures")
+    ev.add_argument("--only", metavar="NAME", help="one fixture directory name")
+    ev.add_argument("--rules", default=None, help="rules file (default: the config's)")
     g = sub.add_parser("suggest-config", help="print a draft config from the running OpenRC services")
     g.add_argument("--all", action="store_true", help="include system services (sshd, crond, ...)")
     g.add_argument("--run-dir", default="/run/openrc")
@@ -159,6 +170,39 @@ def _refuse_root(inner: list[str], what: str = "investigate") -> int:
         file=sys.stderr,
     )
     return 2
+
+
+def _eval(args: argparse.Namespace) -> int:
+    """Exit 2 with a fixed message and nothing written unless every guard passes."""
+    if os.environ.get("CI"):
+        print("logwatch: eval --live refuses to run when CI is set", file=sys.stderr)
+        return 2
+    if not args.live:
+        print("logwatch: eval needs --live (it calls the real model and costs money)", file=sys.stderr)
+        return 2
+    if args.max_usd is None or not math.isfinite(args.max_usd) or args.max_usd <= 0 or args.runs < 1:
+        print("logwatch: eval needs --max-usd set to a positive dollar amount and --runs of at least 1", file=sys.stderr)
+        return 2
+    if os.geteuid() == 0:
+        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "eval", args.config, "--live",
+                             "--runs", str(args.runs), "--max-usd", str(args.max_usd)], "eval")
+    config = load_config(Path(args.config))
+    ic = config.investigator
+    if ic is None or not ic.base_url or not ic.api_key_env:
+        print("logwatch: eval needs an investigator: block with base_url and api_key_env in the config", file=sys.stderr)
+        return 2
+    key = os.environ.get(ic.api_key_env)
+    if not key:
+        print(f"logwatch: environment variable {ic.api_key_env} is not set (investigator key)", file=sys.stderr)
+        return 2
+    tier2 = None
+    t2key = os.environ.get(config.llm.api_key_env) if config.llm.enabled else None
+    if t2key:
+        tier2 = AnthropicClient(config.llm.base_url, t2key, config.llm.model)
+    md = run_live(config, Path(args.fixtures), Path(args.rules or config.rules_path), args.runs, args.max_usd,
+                  AnthropicToolClient(ic.base_url, key), tier2, Path(config.report_dir) / "eval", only=args.only)
+    print(f"scorecard: {md}")
+    return 0
 
 
 def _spawn_child(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
@@ -426,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "investigate":
             return _investigate(args)
+        if args.command == "eval":
+            return _eval(args)
         if args.command == "investigations":
             return _investigations(args)
         if args.command == "investigate-worker":
