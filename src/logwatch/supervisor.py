@@ -77,11 +77,13 @@ def read_cmdline(pid: int) -> list[str] | None:
     return [p.decode("utf-8", "surrogateescape") for p in parts]
 
 
-def is_our_worker(cmdline: list[str] | None, inv_id: int, run_token: str) -> bool:
-    """True only for a logwatch investigate-worker for this row and this run token."""
+def is_our_worker(cmdline: list[str] | None, inv_id: int, run_token: str, config_path: str | None = None) -> bool:
+    """True only for a logwatch investigate-worker for this row and this run token (and this config, when given)."""
     if not cmdline or not run_token or len(cmdline) < 5:
         return False
     if cmdline[-4] != "investigate-worker" or cmdline[-2] != str(inv_id) or cmdline[-1] != run_token:
+        return False
+    if config_path is not None and os.path.abspath(cmdline[-3]) != os.path.abspath(config_path):
         return False
     return any(os.path.basename(part) == "logwatch" for part in cmdline[:-4])
 
@@ -118,7 +120,7 @@ class Supervisor:
         self._grace = timedelta(seconds=ic.worker_grace_s)
         self._child: _Child | None = None
         self._kill_since: datetime | None = None
-        self._signalled: dict[int, tuple[str, bool]] = {}  # rows we did not start: id -> (why, killed)
+        self._signalled: dict[int, str] = {}  # rows we did not start, sent SIGTERM: id -> why
         self.started: list[int] = []  # rows this supervisor claimed, in order
 
     @property
@@ -146,7 +148,10 @@ class Supervisor:
         if self._child is not None:
             self._watch_child(now, kill_due)
         own = self._child.inv_id if self._child is not None else None
-        for row in self.state.running():
+        running = self.state.running()
+        for gone in set(self._signalled) - {r.id for r in running}:
+            del self._signalled[gone]  # finished by its worker after SIGTERM
+        for row in running:
             if row.id != own:
                 self._watch_other(row, now, kill_due)
         if self._child is None and not stop:
@@ -181,22 +186,21 @@ class Supervisor:
             if overdue:
                 self.state.fail(row.id, "timeout", now)
             return
-        signalled = self._signalled.get(row.id)
-        if not is_our_worker(self._cmdline(row.pid), row.id, row.run_token):
-            self._signalled.pop(row.id, None)
-            self.state.fail(row.id, signalled[0] if signalled else "interrupted", now)
+        signalled = self._signalled.pop(row.id, None)
+        if not self._ours(row):
+            self.state.fail(row.id, signalled or "interrupted", now)
+            if signalled is None:
+                self._requeue(row.id, now)  # a service-owned run gets its one retry; a CLI run never does
             return
         if signalled is not None:
-            why, killed = signalled
-            if not killed:
-                self._signal(row.pid, signal.SIGKILL)
-                self._signalled[row.id] = (why, True)
-                self.state.fail(row.id, why, now)
+            # still alive a pass after SIGTERM: SIGKILL, and the row is settled (failed rows are not watched)
+            self._signal(row.pid, signal.SIGKILL)
+            self.state.fail(row.id, signalled, now)
             return
         why = "timeout" if overdue else ("kill_switch" if kill_due else "")
         if why:
             self._signal(row.pid, signal.SIGTERM)
-            self._signalled[row.id] = (why, False)
+            self._signalled[row.id] = why
 
     def _start_next(self, now: datetime) -> None:
         ic = self.config.investigator
@@ -238,13 +242,14 @@ class Supervisor:
         """At service start, before the first tick: settle rows a previous run left running.
 
         A dead or foreign worker's row, and a live worker a previous service instance started (terminated
-        first), become failed/interrupted and are requeued once through intake as a retry. A live CLI worker is
-        left alone (tick enforces its deadline). Returns the ids of the rows written for the requeues.
+        first), become failed/interrupted; service-owned ones are requeued once through intake as a retry
+        (CLI-owned ones never are). A live CLI worker is left alone (tick enforces its deadline). Returns the
+        ids of the rows written for the requeues.
         """
         now = self._now()
         new: list[int] = []
         for row in self.state.running():
-            alive = row.pid is not None and is_our_worker(self._cmdline(row.pid), row.id, row.run_token)
+            alive = self._ours(row)
             if row.owner == "cli" and (alive or row.pid is None):
                 continue  # a hand-run investigation, possibly in progress: tick enforces its deadline
             if alive:
@@ -256,29 +261,40 @@ class Supervisor:
                 new.append(requeued)
         return new
 
+    def _ours(self, row: Investigation) -> bool:
+        """The row's pid is still a logwatch worker for this row, token, and config (guards against pid reuse)."""
+        return row.pid is not None and is_our_worker(self._cmdline(row.pid), row.id, row.run_token, self.config_path)
+
     def _terminate_pid(self, row: Investigation) -> None:
         """SIGTERM, up to worker_grace_s for it to go, then SIGKILL. Only while the pid is still that worker."""
         assert row.pid is not None
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            if not is_our_worker(self._cmdline(row.pid), row.id, row.run_token):
+            if not self._ours(row):
                 return
             self._signal(row.pid, sig)
             for _ in range(int(self._grace.total_seconds() / RECOVER_POLL_S) + 1):
-                if not is_our_worker(self._cmdline(row.pid), row.id, row.run_token):
+                if not self._ours(row):
                     return
                 self._sleep(RECOVER_POLL_S)
 
     def _requeue(self, inv_id: int, now: datetime) -> int | None:
-        """One retry for a row that was interrupted. A retry that is interrupted again stays failed."""
+        """One retry for a service-owned row that was interrupted.
+
+        Never for a retry (interrupted twice stays failed) and never for a CLI-owned row: the owner's question
+        is not stored, so a retry could not repeat what was asked.
+        """
         row = self.state.get_investigation(inv_id)
         if row is None or (row.status, row.reason) != ("failed", "interrupted"):
             return None  # the worker finished it first
-        if row.kind == "retry" or row.retry_of is not None:
+        if row.kind == "retry" or row.retry_of is not None or row.owner == "cli":
             return None
-        payload = {k: v for k, v in row.payload.items() if k != "alert_kind"}
+        payload = {k: v for k, v in row.payload.items() if k not in ("alert_kind", "severity")}
         alert_kind = str(row.payload.get("alert_kind") or row.kind)
-        res = trigger(self.config, self.state, Trigger("retry", alert_kind, "high", row.source, row.signature, row.title,
-                                                       payload, row.alert_id, retry_of=row.id), now)
+        severity = row.payload.get("severity")
+        if severity not in ("low", "medium", "high"):
+            severity = "high"  # rows written before intake stored it
+        res = trigger(self.config, self.state, Trigger("retry", alert_kind, str(severity), row.source, row.signature,
+                                                       row.title, payload, row.alert_id, retry_of=row.id), now)
         return res.id
 
     def shutdown(self) -> None:

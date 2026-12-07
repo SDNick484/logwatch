@@ -3,6 +3,7 @@
 A real `python -m logwatch investigate-worker` talks to FakeMessagesServer on 127.0.0.1; the Service runs
 in this process (or, for the crash test, as `python -m logwatch run` in a child) with tier1_interval_s 1.
 """
+import json
 import os
 import signal
 import socket
@@ -203,6 +204,46 @@ def test_kill_switch_mid_run_tier1_keeps_cycling(tmp_path):
             state.close()
 
 
+def kill_service_mid_run(path, config, state, inv, api):
+    """Start `python -m logwatch run`, wait until its worker is in the model call, SIGKILL the service.
+
+    Returns the orphaned worker's (pid, row id, run token); the worker is confirmed alive and still ours.
+    """
+    env = {"PATH": os.environ.get("PATH", ""), KEY_VAR: KEY, "LOGWATCH_HA_TOKEN": "ha-token"}
+    service = subprocess.Popen([sys.executable, "-m", "logwatch", "run", str(path)], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            row = state.get_investigation(inv)
+            if row.pid and api.requests:
+                break
+            time.sleep(0.1)
+        row = state.get_investigation(inv)
+        assert (row.status, row.owner) == ("running", "service") and row.pid and api.requests
+    finally:
+        service.send_signal(signal.SIGKILL)
+        service.wait(5)
+    assert is_our_worker(read_cmdline(row.pid), row.id, row.run_token, str(path))  # it outlived its service
+    return row.pid, row.id, row.run_token
+
+
+def kill_orphan(orphan):
+    if orphan is not None and is_our_worker(read_cmdline(orphan[0]), orphan[1], orphan[2]):
+        os.kill(orphan[0], signal.SIGKILL)
+
+
+def run_until_idle(sup, state, seconds=15):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and (sup.busy or state.running() or state.queued()):
+        sup.tick()
+        time.sleep(0.1)
+
+
+def investigation_messages(state):
+    return [t for (t,) in state._db.execute("SELECT title FROM outbox")].count(f"Investigation: {TITLE}")
+
+
 def test_service_killed_mid_run_recovered(tmp_path):
     gate = threading.Event()
 
@@ -210,7 +251,6 @@ def test_service_killed_mid_run_recovered(tmp_path):
         gate.wait(20)  # the first worker is mid-call when its service dies
         return resp(read_log())
 
-    service = None
     orphan = None
     spawn = Spawned()
     with FakeMessagesServer([first_call], responder=good_responder) as api:
@@ -219,45 +259,71 @@ def test_service_killed_mid_run_recovered(tmp_path):
         state = State(Path(config.state_dir) / "logwatch.db")
         try:
             inv = queue_crash(config, state)
-            env = {"PATH": os.environ.get("PATH", ""), KEY_VAR: KEY, "LOGWATCH_HA_TOKEN": "ha-token"}
-            service = subprocess.Popen([sys.executable, "-m", "logwatch", "run", str(path)], env=env,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            end = time.monotonic() + 15
-            while time.monotonic() < end:
-                row = state.get_investigation(inv)
-                if row.pid and api.requests:
-                    break
-                time.sleep(0.1)
-            row = state.get_investigation(inv)
-            assert (row.status, row.owner) == ("running", "service") and row.pid and api.requests
-            orphan = (row.pid, row.id, row.run_token)
-            service.send_signal(signal.SIGKILL)
-            service.wait(5)
-            assert is_our_worker(read_cmdline(row.pid), row.id, row.run_token)  # the worker outlived its service
-
+            orphan = kill_service_mid_run(path, config, state, inv, api)
             sup = Supervisor(config, str(path), state, {"PATH": os.environ.get("PATH", ""), KEY_VAR: KEY}, spawn=spawn)
             (retry,) = sup.recover()
-            assert not is_our_worker(read_cmdline(row.pid), row.id, row.run_token)  # terminated by recovery
-            gate.set()  # if it had survived, its late answer would arrive now and its finish would be fenced
+            assert not is_our_worker(read_cmdline(orphan[0]), orphan[1], orphan[2])  # terminated by recovery
+            gate.set()
             old = state.get_investigation(inv)
             assert (old.status, old.reason) == ("failed", "interrupted")
 
-            end = time.monotonic() + 15
-            while time.monotonic() < end and (state.running() or state.queued()):
-                sup.tick()
-                time.sleep(0.1)
+            run_until_idle(sup, state)
             new = state.get_investigation(retry)
             assert (new.status, new.outcome, new.retry_of) == ("done", "complete", inv)
             assert state._db.execute("SELECT COUNT(*) FROM investigations WHERE retry_of=?", (inv,)).fetchone()[0] == 1
-            titles = [t for (t,) in state._db.execute("SELECT title FROM outbox")]
-            assert titles.count(f"Investigation: {TITLE}") == 1
+            assert investigation_messages(state) == 1
         finally:
             gate.set()
-            if service is not None and service.poll() is None:
-                service.kill()
-                service.wait(5)
-            if orphan is not None and is_our_worker(read_cmdline(orphan[0]), orphan[1], orphan[2]):
-                os.kill(orphan[0], signal.SIGKILL)
+            kill_orphan(orphan)
+            assert spawn.cleanup() == []
+            state.close()
+
+
+def test_orphan_late_finish_is_fenced(tmp_path):
+    """Recovery that cannot see the orphan (it looks dead) fails the row; the orphan's late answer is fenced."""
+    gate = threading.Event()
+
+    def first_call(body):
+        gate.wait(20)
+        return resp(read_log())
+
+    orphan = None
+    spawn = Spawned()
+    signals = []
+    with FakeMessagesServer([first_call], responder=good_responder) as api:
+        path = write_config(tmp_path, api.base_url, max_seconds=30, grace=2)
+        config = load_config(path)
+        state = State(Path(config.state_dir) / "logwatch.db")
+        try:
+            inv = queue_crash(config, state)
+            orphan = kill_service_mid_run(path, config, state, inv, api)
+            sup = Supervisor(config, str(path), state, {"PATH": os.environ.get("PATH", ""), KEY_VAR: KEY}, spawn=spawn,
+                             cmdline=lambda pid: None, signal_pid=lambda pid, sig: signals.append((pid, sig)))
+            (retry,) = sup.recover()
+            assert signals == []  # it looked dead, so it was never signalled
+            assert is_our_worker(read_cmdline(orphan[0]), orphan[1], orphan[2])  # and is still running
+
+            gate.set()  # the orphan gets its late answer and carries on
+            end = time.monotonic() + 15
+            while time.monotonic() < end and is_our_worker(read_cmdline(orphan[0]), orphan[1], orphan[2]):
+                time.sleep(0.1)
+            assert not is_our_worker(read_cmdline(orphan[0]), orphan[1], orphan[2])  # it exited by itself
+            old = state.get_investigation(inv)
+            assert (old.status, old.reason, old.verdict) == ("failed", "interrupted", None)
+            transcript = json.loads((tmp_path / "state" / "audit" / "investigations" / f"inv-{inv}.json").read_text())
+            assert transcript["superseded"] is True and transcript["run_token"] == orphan[2]
+            assert investigation_messages(state) == 0  # nothing from the orphan
+            assert not list((tmp_path / "reports").rglob(f"*-inv-{inv}.md"))
+
+            run_until_idle(sup, state)
+            new = state.get_investigation(retry)
+            assert (new.status, new.outcome, new.retry_of) == ("done", "complete", inv)
+            assert (state.get_investigation(inv).status, state.get_investigation(inv).reason) == ("failed", "interrupted")
+            assert state._db.execute("SELECT COUNT(*) FROM investigations WHERE retry_of=?", (inv,)).fetchone()[0] == 1
+            assert investigation_messages(state) == 1  # exactly one, from the retry
+        finally:
+            gate.set()
+            kill_orphan(orphan)
             assert spawn.cleanup() == []
             state.close()
 

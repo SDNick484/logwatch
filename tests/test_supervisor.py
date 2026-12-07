@@ -112,6 +112,10 @@ def test_helpers():
     assert not is_our_worker(None, 7, "tok") and not is_our_worker([], 7, "tok")
     assert not is_our_worker(["/usr/bin/vim", "investigate-worker", "/c", "7", "tok"], 7, "tok")
     assert not is_our_worker([sys.executable, "-m", "logwatch", "investigate", "/c", "7", "tok"], 7, "tok")
+    assert is_our_worker(ok, 7, "tok", "/c.yaml") and is_our_worker(ok, 7, "tok", "/etc/../c.yaml")
+    assert not is_our_worker(ok, 7, "tok", "/etc/logwatch/other.yaml")
+    rel = [*ok[:4], "c.yaml", "7", "tok"]
+    assert is_our_worker(rel, 7, "tok", os.path.abspath("c.yaml"))
     mine = read_cmdline(os.getpid())
     assert mine and os.path.basename(mine[0]).startswith("python")
     assert read_cmdline(2**22 + 12345) is None
@@ -362,6 +366,84 @@ def test_dead_cli_worker_is_interrupted(tmp_path):
     inv, _ = _claimed(h, "cli", 888)  # no such process
     h.supervisor().tick()
     assert (h.row(inv).status, h.row(inv).reason) == ("failed", "interrupted") and h.signals == []
+    assert h.state.queued() == [] and h.spawned == []  # a CLI run is never requeued: its question was not stored
+
+
+def test_recover_never_requeues_a_dead_cli_row(tmp_path):
+    h = Harness(tmp_path)
+    inv, argv = _claimed(h, "cli", 888)
+    h.procs[888] = ["/usr/bin/vim"]  # pid reused
+    assert h.supervisor().recover() == []
+    assert (h.row(inv).status, h.row(inv).reason) == ("failed", "interrupted")
+    assert h.state.queued() == [] and h.signals == []
+
+
+def test_tick_requeues_a_dead_service_row_once(tmp_path):
+    h = Harness(tmp_path)
+    inv, _ = _claimed(h, "service", 777)  # a previous service's worker, gone, that recover did not see
+    sup = h.supervisor()
+    sup.tick()
+    assert (h.row(inv).status, h.row(inv).reason) == ("failed", "interrupted")
+    (retry,) = [r for r in h.state.list_investigations(NOW - timedelta(days=1)) if r.retry_of == inv]
+    assert h.row(retry.id).status == "running"  # the same pass started it
+    sup.tick()
+    assert len([r for r in h.state.list_investigations(NOW - timedelta(days=1)) if r.retry_of == inv]) == 1
+
+
+def test_worker_for_another_config_is_not_signalled(tmp_path):
+    h = Harness(tmp_path)
+    inv, argv = _claimed(h, "cli", 888)
+    h.procs[888] = [*argv[:4], "/etc/logwatch/other.yaml", *argv[5:]]
+    h.clock.advance(60)
+    h.supervisor().tick()
+    assert h.signals == [] and (h.row(inv).status, h.row(inv).reason) == ("failed", "interrupted")
+
+
+def test_retry_keeps_the_original_severity(tmp_path):
+    import json
+
+    h = Harness(tmp_path)
+    medium, _ = _claimed(h, "service", 777, "app")
+    legacy, _ = _claimed_after(h, medium, "service", 778, "db")
+    assert h.row(medium).payload["severity"] == "high"  # intake stores it
+    h.state._db.execute("UPDATE investigations SET payload=? WHERE id=?",
+                        (json.dumps({**h.row(medium).payload, "severity": "medium"}), medium))
+    old = {k: v for k, v in h.row(legacy).payload.items() if k != "severity"}
+    h.state._db.execute("UPDATE investigations SET payload=? WHERE id=?", (json.dumps(old), legacy))
+    by_parent = {h.row(r).retry_of: h.row(r) for r in h.supervisor().recover()}
+    assert by_parent[medium].payload["severity"] == "medium"
+    assert by_parent[legacy].payload["severity"] == "high"  # unknown: written before intake stored it
+    assert by_parent[medium].payload["alert_kind"] == "service_down"
+
+
+def _claimed_after(h, running_id, owner, pid, source):
+    """A second running row (claim allows one at a time, so the first is parked briefly)."""
+    h.state._db.execute("UPDATE investigations SET status='queued' WHERE id=?", (running_id,))
+    inv, argv = _claimed(h, owner, pid, source)
+    h.state._db.execute("UPDATE investigations SET status='running' WHERE id=?", (running_id,))
+    return inv, argv
+
+
+def test_signalled_rows_are_forgotten(tmp_path):
+    h = Harness(tmp_path)
+    killed, argv = _claimed(h, "cli", 888)
+    h.procs[888] = argv
+    sup = h.supervisor()
+    h.clock.advance(15)
+    sup.tick()
+    assert sup._signalled == {killed: "timeout"}
+    sup.tick()
+    assert h.signals[-1] == (888, signal.SIGKILL) and sup._signalled == {}
+    # a worker that finishes its row after SIGTERM is forgotten too
+    done, argv2 = _claimed(h, "cli", 889, "db")
+    h.procs[889] = argv2
+    h.clock.advance(15)
+    sup.tick()
+    assert sup._signalled == {done: "timeout"}
+    assert h.state.finish(done, h.row(done).run_token, status="done", reason="deadline", outcome="budget_exhausted",
+                          now=h.clock())
+    sup.tick()
+    assert sup._signalled == {} and h.row(done).outcome == "budget_exhausted"
 
 
 def test_pid_reuse_not_signalled(tmp_path):
@@ -372,9 +454,10 @@ def test_pid_reuse_not_signalled(tmp_path):
     h.supervisor().tick()
     assert h.signals == []
     assert (h.row(inv).status, h.row(inv).reason) == ("failed", "interrupted")
+    assert h.state.queued() == []  # CLI-owned: not requeued
     other, argv = _claimed(h, "service", 1000, "db")
     h.procs[1000] = [*argv[:-1], "another-token"]  # a worker for another run
-    assert len(h.supervisor().recover()) == 1
+    assert len(h.supervisor().recover()) == 1  # service-owned: one retry
     assert h.signals == [] and h.row(other).reason == "interrupted"
 
 
@@ -414,6 +497,17 @@ def test_shutdown_kills_a_worker_that_ignores_term(tmp_path):
     proc.kill = lambda: (proc.signals.append("KILL"), setattr(proc, "code", -9))
     sup.shutdown()
     assert proc.signals == ["TERM", "KILL"]
+
+
+def test_cli_shutdown_does_not_requeue(tmp_path):
+    h = Harness(tmp_path)
+    inv = h.queue()
+    sup = h.supervisor(owner="cli")
+    sup.tick()
+    proc = h.children[0]
+    proc.terminate = lambda: (proc.signals.append("TERM"), setattr(proc, "code", -15))
+    sup.shutdown()
+    assert (h.row(inv).status, h.row(inv).reason) == ("failed", "interrupted") and h.state.queued() == []
 
 
 @pytest.mark.parametrize("owner", ["service", "cli"])
