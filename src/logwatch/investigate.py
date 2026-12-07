@@ -171,7 +171,7 @@ def _first_message(config: Config, inv: Investigation, outbound: Outbound, quest
         **inv.payload,
         "sources": [_declared(s) for s in config.sources],
     }
-    text, _ = outbound(data)
+    text, _, _ = outbound(data)
     what = "request" if inv.kind == "manual" else "alert"
     message = f"Investigate this {what}, then call submit_note.\n{text}"
     if question:
@@ -224,7 +224,8 @@ def run_investigation(
         seen: list[tuple[str, str]] = []
 
         def execute(name: str, args: Any) -> tuple[str, bool]:
-            text, plain, is_error = REGISTRY.call(ctx, name, args)
+            res = REGISTRY.call(ctx, name, args)
+            text, plain, is_error = res.text, res.plain, res.is_error
             seen.append((text, plain))
             calls.append({"call": len(seen), "name": name, "input": args, "is_error": is_error})
             return f"call {len(seen)}\n{text}", is_error

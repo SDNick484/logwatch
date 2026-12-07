@@ -66,6 +66,8 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
             newest = max((e.ts for e in fetched if e.ts is not None), default=None)
             state.set_kv("cf:since", ((newest + timedelta(seconds=1)) if newest else now).isoformat())
             events += fetched
+            if investigator_enabled(config):
+                state.add_access_events(fetched, now)
 
     findings, remainder = rules.apply(events)
     state.add_findings(findings, now)
@@ -144,6 +146,7 @@ def _prune(config: Config, state: State, now: datetime) -> None:
     state.prune_cluster_history((now.date() - timedelta(days=30)).isoformat())
     state.prune_usage(now - timedelta(days=90))
     state.prune_alert_log(now - timedelta(days=30))
+    state.prune_access_events(now - timedelta(days=7))
 
 
 def digest_cycle(

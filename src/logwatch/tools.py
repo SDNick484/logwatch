@@ -21,7 +21,9 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .cluster import _template as event_template
 from .config import Config, Source
+from .enums import MEMORY_KINDS  # noqa: F401 - re-exported
 from .parse import parse_line
+from .readlog import ToolError, file_names, parse_range
 from .redact import AddressStandIns, redact, residual_secret_scan
 from .state import State
 
@@ -36,8 +38,16 @@ MAX_LINE_CHARS = 500  # per line in a tool result; the whole result is capped se
 NOTE_TOOL = "submit_note"
 
 
-class ToolError(Exception):
-    """A refused or failed tool call. The message goes back to the model as is_error."""
+MAX_ACCESS_EVENTS = 200
+MAX_ALERTS = 100
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    text: str  # wrapped text for the model
+    plain: str  # unescaped text of every string the model saw, for evidence checks
+    data: Any  # the cleaned structure the model saw
+    is_error: bool
 
 
 def read_tail(path: str, max_bytes: int) -> list[str]:
@@ -86,14 +96,14 @@ class Outbound:
             return [self._walk(v, plain) for v in data]
         return data
 
-    def __call__(self, data: Any) -> tuple[str, str]:
-        """Return (wrapped text for the model, plain text for evidence checks)."""
+    def __call__(self, data: Any) -> tuple[str, str, Any]:
+        """Return (wrapped text for the model, plain text for evidence checks, cleaned data)."""
         plain: list[str] = []
         cleaned = self._walk(data, plain)
         body = json.dumps(cleaned, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
         if len(body) > self._max:
             body = body[: self._max] + " [truncated]"
-        return f"<log_data>\n{body}\n</log_data>", "\n".join(plain)
+        return f"<log_data>\n{body}\n</log_data>", "\n".join(plain), cleaned
 
 
 @dataclass
@@ -106,6 +116,7 @@ class ToolContext:
     known_clusters: dict[str, tuple[str, str]] = field(default_factory=dict)  # id -> (source, template)
     context_bytes: int = 1048576
     read: Callable[[str, int], list[str]] = read_tail
+    alert_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -146,8 +157,8 @@ class Registry:
     def definitions(self) -> list[dict]:
         return [t.definition for t in self._tools.values()] + [SUBMIT_NOTE]
 
-    def call(self, ctx: ToolContext, name: str, args: Any) -> tuple[str, str, bool]:
-        """Run one tool. Returns (wrapped text for the model, plain text, is_error). Never raises."""
+    def call(self, ctx: ToolContext, name: str, args: Any) -> ToolResult:
+        """Run one tool and return its ToolResult. Never raises."""
         tool = self._tools.get(name)
         try:
             if tool is None:
@@ -160,8 +171,8 @@ class Registry:
             data, is_error = {"error": str(e)}, True
         except Exception as e:  # noqa: BLE001 - a broken handler is a tool error, never a crash
             data, is_error = {"error": f"{name} failed: {type(e).__name__}"}, True
-        text, plain = ctx.outbound(data)
-        return text, plain, is_error
+        text, plain, cleaned = ctx.outbound(data)
+        return ToolResult(text, plain, cleaned, is_error)
 
 
 REGISTRY = Registry()
@@ -370,3 +381,84 @@ def recent_findings(ctx: ToolContext, args: dict) -> Any:
             for t, f in rows[-50:]
         ],
     }
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat(timespec="seconds") if dt else None
+
+
+@REGISTRY.register(
+    "list_sources",
+    "The declared sources: name, service, container, and the names of their log files.",
+    {},
+)
+def list_sources(ctx: ToolContext, args: dict) -> Any:
+    return {"sources": [
+        {"name": s.name, "service": s.service, "container": s.docker, "files": list(file_names(s))}
+        for s in ctx.config.sources
+    ]}
+
+
+@REGISTRY.register(
+    "get_alert",
+    "One alert from the alert log by its id: kind, source, severity, title, message, and when it opened and cleared.",
+    {"id": {"type": "integer", "description": "An alert id from the first message or recent_alerts"}},
+)
+def get_alert(ctx: ToolContext, args: dict) -> Any:
+    aid = args["id"]
+    if not isinstance(aid, int) or isinstance(aid, bool):
+        raise ToolError("id must be an integer")
+    rec = ctx.state.get_alert(aid)
+    if rec is None:
+        raise ToolError("unknown alert id")
+    return {"id": rec.id, "kind": rec.kind, "source": rec.source, "severity": rec.severity, "title": rec.title,
+            "message": rec.message, "opened": _iso(rec.opened), "cleared": _iso(rec.cleared)}
+
+
+@REGISTRY.register(
+    "recent_alerts",
+    "Alerts opened in the last 1 to 48 hours, oldest first (at most 100).",
+    {"hours": {"type": "integer", "description": "1 to 48"}},
+)
+def recent_alerts(ctx: ToolContext, args: dict) -> Any:
+    hours = _int(args, "hours", 1, 48)
+    rows = ctx.state.recent_alerts(ctx.now - timedelta(hours=hours))
+    return {"hours": hours, "alerts": [
+        {"id": r.id, "kind": r.kind, "source": r.source, "severity": r.severity, "title": r.title,
+         "opened": _iso(r.opened), "cleared": _iso(r.cleared)}
+        for r in rows[-MAX_ALERTS:]
+    ]}
+
+
+@REGISTRY.register(
+    "access_log_events",
+    "Cloudflare Access events (time, app, action, address, country) stored at collection time, at most 200. "
+    "since and until are ISO-8601 UTC; the range is clamped to 24 hours within the last 7 days.",
+    {
+        "since": {"type": "string", "description": "ISO-8601 start time, UTC"},
+        "until": {"type": "string", "description": "ISO-8601 end time, UTC"},
+    },
+)
+def access_log_events(ctx: ToolContext, args: dict) -> Any:
+    since, until = parse_range(args["since"], args["until"], ctx.now)
+    if since is None or until is None:
+        raise ToolError("since and until are required")
+    rows = ctx.state.access_events(since, until, MAX_ACCESS_EVENTS + 1)
+    return {"since": _iso(since), "until": _iso(until), "truncated": len(rows) > MAX_ACCESS_EVENTS,
+            "events": rows[:MAX_ACCESS_EVENTS]}
+
+
+@REGISTRY.register(
+    "prior_investigations",
+    "Earlier investigations of a source in the last 1 to 30 days, as enum values only: day, alert kind, "
+    "cause category, confidence, outcome. It never says why.",
+    {
+        "source": {"type": "string", "description": "A source name from the first message"},
+        "days": {"type": "integer", "description": "1 to 30"},
+    },
+)
+def prior_investigations(ctx: ToolContext, args: dict) -> Any:
+    src = _source(ctx, args)
+    days = _int(args, "days", 1, 30)
+    since_day = (ctx.now.date() - timedelta(days=days)).isoformat()
+    return {"source": src.name, "days": days, "investigations": ctx.state.memory_for(src.name, since_day)}

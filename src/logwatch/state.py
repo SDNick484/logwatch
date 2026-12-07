@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .enums import CAUSE_CATEGORIES, CONFIDENCES, MEMORY_KINDS, OUTCOMES
 from .events import Event, Finding
 
 _SCHEMA = """
@@ -40,6 +41,29 @@ CREATE TABLE IF NOT EXISTS alert_log (id INTEGER PRIMARY KEY AUTOINCREMENT, kind
 CREATE INDEX IF NOT EXISTS alert_log_key ON alert_log (key, cleared);
 CREATE INDEX IF NOT EXISTS alert_log_opened ON alert_log (opened);
 """
+
+
+def _in(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{v}'" for v in values)
+
+
+# schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
+_V3_DDL = (
+    "CREATE TABLE IF NOT EXISTS access_events (id INTEGER PRIMARY KEY, ts REAL NOT NULL, app TEXT NOT NULL, "
+    "action TEXT NOT NULL, address TEXT NOT NULL, country TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS access_events_ts ON access_events (ts)",
+    # Memory is enum-only: no column can hold free text, and CHECK constraints enforce it.
+    "CREATE TABLE IF NOT EXISTS investigation_memory ("
+    "inv_id INTEGER PRIMARY KEY, day TEXT NOT NULL, "
+    "source TEXT NOT NULL CHECK (source NOT GLOB '*[^A-Za-z0-9._-]*'), "
+    f"alert_kind TEXT NOT NULL CHECK (alert_kind IN ({_in(MEMORY_KINDS)}) OR "
+    "(alert_kind GLOB 'finding:*' AND alert_kind NOT GLOB '*[^A-Za-z0-9._:-]*')), "
+    f"cause_category TEXT NOT NULL CHECK (cause_category IN ({_in(CAUSE_CATEGORIES)})), "
+    f"confidence TEXT NOT NULL CHECK (confidence IN ({_in(CONFIDENCES)})), "
+    f"outcome TEXT NOT NULL CHECK (outcome IN ({_in(OUTCOMES)})))",
+    "CREATE INDEX IF NOT EXISTS investigation_memory_idx ON investigation_memory (source, day)",
+)
+_SCHEMA += ";\n".join(_V3_DDL) + ";\n"
 
 
 @dataclass(frozen=True)
@@ -121,7 +145,7 @@ def token_count(usage: dict, key: str) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
 
-_SCHEMA_VERSION = 2  # PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd
+_SCHEMA_VERSION = 3  # PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd, 3 = access_events + memory
 _INV_COLS = (
     "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
     "deadline, alert_id, retry_of, verdict, report_path, transcript_path, input_tokens, output_tokens, cost_usd, note"
@@ -262,6 +286,42 @@ class State:
         )
         return [self._alert_record(r) for r in rows]
 
+    def add_access_events(self, events: list[Event], now: datetime) -> None:
+        """Store Cloudflare Access events (already redacted) for the investigator's access_log_events tool."""
+        self._db.executemany(
+            "INSERT INTO access_events (ts, app, action, address, country) VALUES (?,?,?,?,?)",
+            [((e.ts or now).timestamp(), e.fields.get("app", "-"), e.fields.get("action", "-"),
+              e.fields.get("ip", "-"), e.fields.get("country", "-")) for e in events],
+        )
+
+    def access_events(self, since: datetime, until: datetime, limit: int | None = None) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT ts, app, action, address, country FROM access_events WHERE ts>=? AND ts<=? ORDER BY ts, id LIMIT ?",
+            (since.timestamp(), until.timestamp(), -1 if limit is None else limit),
+        )
+        return [{"time": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"), "app": app,
+                 "action": action, "address": addr, "country": country} for ts, app, action, addr, country in rows]
+
+    def prune_access_events(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM access_events WHERE ts<?", (before.timestamp(),))
+
+    def add_memory(self, inv_id: int, day: str, source: str, alert_kind: str, cause_category: str,
+                   confidence: str, outcome: str) -> None:
+        """Remember one investigation as enum values only. The CHECK constraints reject anything else."""
+        self._db.execute(
+            "INSERT OR REPLACE INTO investigation_memory "
+            "(inv_id, day, source, alert_kind, cause_category, confidence, outcome) VALUES (?,?,?,?,?,?,?)",
+            (inv_id, day, source, alert_kind, cause_category, confidence, outcome),
+        )
+
+    def memory_for(self, source: str, since_day: str) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT day, source, alert_kind, cause_category, confidence, outcome FROM investigation_memory "
+            "WHERE source=? AND day>=? ORDER BY day, inv_id", (source, since_day),
+        )
+        keys = ("day", "source", "alert_kind", "cause_category", "confidence", "outcome")
+        return [dict(zip(keys, r)) for r in rows]
+
     def prune_alert_log(self, before: datetime) -> None:
         self._db.execute("DELETE FROM alert_log WHERE opened<?", (before.timestamp(),))
 
@@ -383,6 +443,9 @@ class State:
             if ver < 2:
                 if "cost_usd" not in {r[1] for r in self._db.execute("PRAGMA table_info(usage)")}:
                     self._db.execute("ALTER TABLE usage ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0")
+            if ver < 3:
+                for ddl in _V3_DDL:
+                    self._db.execute(ddl)
             if ver < _SCHEMA_VERSION:
                 self._db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             self._db.execute("COMMIT")

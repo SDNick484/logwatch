@@ -282,7 +282,7 @@ def test_migration_runs_once(tmp_path):
     s.close()
     s = _state(tmp_path)
     assert s.get_investigation(a).outcome == ""
-    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 3
     s.close()
 
 
