@@ -390,6 +390,29 @@ def test_tick_requeues_a_dead_service_row_once(tmp_path):
     assert len([r for r in h.state.list_investigations(NOW - timedelta(days=1)) if r.retry_of == inv]) == 1
 
 
+def test_config_through_a_symlink_still_matches(tmp_path):
+    real = tmp_path / "etc" / "config.yaml"
+    real.parent.mkdir()
+    real.write_text("x")
+    link = tmp_path / "config-link.yaml"
+    link.symlink_to(real)
+    argv = worker_argv(str(link), 7, "tok")
+    assert argv[4] == str(real)  # every worker carries the canonical path
+    assert is_our_worker(argv, 7, "tok", str(link)) and is_our_worker(argv, 7, "tok", str(real))
+    # a worker started with the link in its argv (not through worker_argv) is still ours
+    assert is_our_worker([*argv[:4], str(link), "7", "tok"], 7, "tok", str(real))
+    # and a supervisor built from the link spawns that canonical path and keeps a live worker alive
+    h = Harness(tmp_path / "h")
+    inv, _ = _claimed(h, "cli", 888)
+    h.procs[888] = [*worker_argv(str(link), inv, h.row(inv).run_token)]
+    sup = Supervisor(h.config, str(real), h.state, ENV, spawn=h.spawn, cmdline=h.cmdline, signal_pid=h.signal_pid,
+                     utcnow=h.clock, sleep=lambda s: None)
+    h.procs[888] = [*h.procs[888][:4], str(link), *h.procs[888][5:]]
+    assert sup.recover() == [] and h.row(inv).status == "running"
+    sup.tick()
+    assert h.row(inv).status == "running" and h.signals == []
+
+
 def test_worker_for_another_config_is_not_signalled(tmp_path):
     h = Harness(tmp_path)
     inv, argv = _claimed(h, "cli", 888)

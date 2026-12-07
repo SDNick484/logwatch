@@ -51,7 +51,8 @@ def utcnow() -> datetime:
 
 
 def worker_argv(config_path: str, inv_id: int, run_token: str) -> list[str]:
-    return [sys.executable, "-m", "logwatch", "investigate-worker", config_path, str(inv_id), run_token]
+    """The worker's argument list. The config path is canonical (realpath), so is_our_worker can match it."""
+    return [sys.executable, "-m", "logwatch", "investigate-worker", os.path.realpath(config_path), str(inv_id), run_token]
 
 
 def scrubbed_env(env: Mapping[str, str], key_var: str) -> dict[str, str]:
@@ -83,7 +84,8 @@ def is_our_worker(cmdline: list[str] | None, inv_id: int, run_token: str, config
         return False
     if cmdline[-4] != "investigate-worker" or cmdline[-2] != str(inv_id) or cmdline[-1] != run_token:
         return False
-    if config_path is not None and os.path.abspath(cmdline[-3]) != os.path.abspath(config_path):
+    # realpath on both sides: a config reached through a symlink or a relative path is the same config
+    if config_path is not None and os.path.realpath(cmdline[-3]) != os.path.realpath(config_path):
         return False
     return any(os.path.basename(part) == "logwatch" for part in cmdline[:-4])
 
@@ -108,7 +110,7 @@ class Supervisor:
         if ic is None:
             raise ValueError("the supervisor needs an investigator block")
         self.config = config
-        self.config_path = os.path.abspath(config_path)
+        self.config_path = os.path.realpath(config_path)
         self.state = state
         self.env = env
         self.owner = owner
