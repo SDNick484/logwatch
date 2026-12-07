@@ -20,7 +20,8 @@ def test_all_spec_cases_present():
     ])
 
 
-@pytest.mark.parametrize("case", CASES)
+# The first investigator's fixtures run through replay_investigation from Task 13; replay() no longer runs them.
+@pytest.mark.parametrize("case", [c for c in CASES if not c.startswith("investigate-")])
 def test_fixture(case):
     assert replay(FIXTURES / case, ROOT / "rules" / "default.yaml") == []
 
@@ -99,18 +100,6 @@ def test_check_config_distinguishes_missing_from_unreadable(tmp_path, capsys):
     assert "cannot read" not in out
 
 
-def test_replay_reports_wrong_note_and_leaked_text(tmp_path):
-    dst = tmp_path / "case"
-    shutil.copytree(FIXTURES / "investigate-restart-loop", dst)
-    data = json.loads((dst / "fixture.json").read_text())
-    data["expected"]["notes_contain"] = ["this text is not in the note"]
-    data["expected"]["model_absent"] = ["5432"]
-    data["expected"]["investigations"] = [["tier1:app", "skipped:budget"]]
-    (dst / "fixture.json").write_text(json.dumps(data))
-    problems = replay(dst, ROOT / "rules" / "default.yaml")
-    assert len(problems) == 3 and any("model_absent" in p for p in problems)
-
-
 def test_check_config_warns_about_the_investigator_key(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("LOGWATCH_INVESTIGATOR_API_KEY", raising=False)
     block = {"enabled": True, "base_url": "https://llm.example", "api_key_env": "LOGWATCH_INVESTIGATOR_API_KEY"}
@@ -140,4 +129,4 @@ def test_once_investigate_runs_the_pending_queue(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(notify.HomeAssistantNotifier, "send", lambda self, t, m, sev: True)
     assert main(["once", "investigate", str(cfg)]) == 0
     out = capsys.readouterr().out
-    assert "investigation: skipped:no-key" in out and "1 pending investigations run" in out
+    assert "investigation: failed: no-key" in out and "1 queued investigations run" in out

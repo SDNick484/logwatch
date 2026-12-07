@@ -67,8 +67,8 @@ def test_budget_token_and_count_caps_still_apply(tmp_path):
     assert "output token cap" in budget_reason(c, s, NOW)
     s2 = State(tmp_path / "s2.db")
     c = _config(tmp_path, max_per_day=1)
-    a = s2.add_investigation("sig", "cluster", "app", "t", {}, NOW, status="running")
-    s2.start_investigation(a, NOW)
+    a = s2.add_investigation("sig", "cluster", "app", "t", {}, NOW, status="queued")
+    assert s2.claim(a, "tok", "service", NOW + timedelta(minutes=3), NOW)
     assert "max_per_day" in budget_reason(c, s2, NOW)
     assert budget_reason(_config(tmp_path, None), s2, NOW) is None
 
@@ -112,8 +112,8 @@ def test_spend_reason_ignores_max_per_day(tmp_path):
 
     c = _config(tmp_path, max_per_day=1)
     s = State(tmp_path / "s.db")
-    s.add_investigation("a", "tier1", "app", "t", {}, NOW, status="running")
-    s.start_investigation(1, NOW)
+    s.add_investigation("a", "tier1", "app", "t", {}, NOW, status="queued")
+    assert s.claim(1, "tok", "service", NOW + timedelta(minutes=3), NOW)
     assert spend_reason(c, s, NOW) is None and "max_per_day" in budget_reason(c, s, NOW)
     s.add_usage(NOW, "investigate", "m", {}, "a", cost_usd=5.0)
     assert "daily_usd" in spend_reason(c, s, NOW) and "daily_usd" in budget_reason(c, s, NOW)

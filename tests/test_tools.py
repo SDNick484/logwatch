@@ -10,7 +10,8 @@ from logwatch.rules import RuleSet
 from logwatch.services import ScriptedProbe
 from logwatch.readlog import windows
 from logwatch.state import State
-from logwatch.tools import REGISTRY, SUBMIT_NOTE, Outbound, Registry, ToolContext
+from logwatch.tools import REGISTRY, Outbound, Registry, ToolContext
+from logwatch.verdict import SUBMIT_VERDICT
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES = RuleSet.load(ROOT / "rules" / "default.yaml")
@@ -103,18 +104,19 @@ def test_definitions_are_strict_and_closed():
     defs = REGISTRY.definitions()
     assert [d["name"] for d in defs] == [
         "cluster_context", "read_log", "service_status", "restart_history", "cluster_history", "recent_findings",
-            "list_sources", "get_alert", "recent_alerts", "access_log_events", "prior_investigations", "submit_note",
+            "list_sources", "get_alert", "recent_alerts", "access_log_events", "prior_investigations", "submit_verdict",
     ]
     for d in defs:
         s = d["input_schema"]
         assert d["strict"] is True and s["additionalProperties"] is False
         assert sorted(s["required"]) == sorted(s["properties"])
-    assert SUBMIT_NOTE["input_schema"]["properties"]["evidence"]["items"]["additionalProperties"] is False
+    assert defs[-1] is SUBMIT_VERDICT
+    assert SUBMIT_VERDICT["input_schema"]["properties"]["evidence"]["items"]["additionalProperties"] is False
 
 
 def test_note_tool_name_cannot_be_registered():
     with pytest.raises(ValueError):
-        Registry().register("submit_note", "d", {})(lambda c, a: None)
+        Registry().register("submit_verdict", "d", {})(lambda c, a: None)
 
 
 RL = {"source": "app", "file": "app.log", "since": None, "until": None, "grep": None, "regex": None}
@@ -142,7 +144,7 @@ RL = {"source": "app", "file": "app.log", "since": None, "until": None, "grep": 
     ("cluster_context", {"cluster_id": "c12345678"}),  # well-formed but not known
     ("cluster_history", {"cluster_id": "c12345678", "days": 3}),
     ("shell", {"command": "id"}),
-    ("submit_note", {}),
+    ("submit_verdict", {}),
 ])
 def test_refusals_return_a_tool_error_and_read_nothing(tmp_path, name, args):
     ctx, reads = make(tmp_path)

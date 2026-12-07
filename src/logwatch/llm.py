@@ -216,7 +216,8 @@ def classify(
 
 MAX_TOKENS = 4096
 MIN_REPLY_TOKENS = 1024  # below this, a reply would likely be cut off: stop instead of paying for the input
-NUDGE = "Call submit_note now with what you have found. Use confidence low if the evidence is thin."
+NUDGE = ("Call submit_verdict now with what you have found. Use cause_category unknown and confidence low "
+         "if the evidence is thin.")
 
 
 class ToolClient(Protocol):

@@ -21,7 +21,7 @@ from .cluster import Cluster, cluster
 from .config import Config, ConfigError
 from .events import Event
 from .intake import cluster_trigger, finding_trigger, trigger
-from .investigate import InvestigatorDeps, enabled as investigator_enabled, run_pending
+from .investigate import InvestigatorDeps, enabled as investigator_enabled
 from .llm import AnthropicClient, AnthropicToolClient, Classification, LLMClient, classify
 from .notify import HomeAssistantNotifier, Notifier, enqueue, flush
 from .parse import parse_line
@@ -31,6 +31,7 @@ from .services import OpenRCProbe, ServiceProbe, tier1_cycle
 from .state import State
 from .tail import read_new
 from .unwatched import UPDATE_HINT, Unwatched, find_unwatched
+from .worker import run_next_in_process
 
 CfFetch = Callable[[datetime], list[Event]]
 Scan = Callable[[], Unwatched]
@@ -170,7 +171,7 @@ def digest_cycle(
     day = now.date().isoformat()
     _guard("recording cluster history", lambda: _record_history(state, clusters, classifications, day))
     _guard("investigating clusters", lambda: _investigate_clusters(config, state, investigator, clusters, classifications, now))
-    investigations = _guard("listing investigations", lambda: state.investigations_finished(since))
+    investigations = _guard("listing investigations", lambda: state.finished_since(since))
     spent = _guard("summing token usage", lambda: state.usage_summary(since))
 
     report_dir = Path(config.report_dir)
@@ -283,8 +284,9 @@ def run_forever(config: Config) -> None:
             last_digest_try = mono
             _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan, rt.investigator))
         _safe("notify", lambda: flush(state, rt.notifier))
-        # After flush, so the alert is delivered before the model is called. One per pass;
-        # Tier 1 waits at most max_seconds while it runs.
-        _safe("investigate", lambda: run_pending(config, state, rt.investigator, datetime.now(timezone.utc)))
+        # After flush, so the alert is delivered before the model is called. One per pass, in process
+        # until the supervisor runs it as a child (Task 11); Tier 1 waits at most max_seconds while it runs.
+        utc = lambda: datetime.now(timezone.utc)  # noqa: E731
+        _safe("investigate", lambda: run_next_in_process(config, state, rt.investigator, utc(), utc))
         stop.wait(5)
     state.close()

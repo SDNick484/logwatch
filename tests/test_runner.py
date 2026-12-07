@@ -287,7 +287,7 @@ def test_digest_prunes_old_rows(tmp_path):
     config, state = setup(tmp_path, "app")
     state.add_usage(NOW - timedelta(days=91), "classify", "m", {"input_tokens": 1}, "x")
     state.add_cluster_history("2025-11-01", [("c00000001", "app", "t", 1, None, None, None)])
-    state.request_investigation("tier1:app", "tier1", "app", "t", {}, NOW - timedelta(days=31), 60, status="skipped:stale")
+    state.add_investigation("tier1:app", "tier1", "app", "t", {}, NOW - timedelta(days=31), status="skipped", reason="stale")
     digest_cycle(config, state, None, NOW)
     for table in ("usage", "cluster_history", "investigations"):
         assert state._db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0

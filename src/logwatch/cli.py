@@ -6,6 +6,7 @@ import os
 import shlex
 import sqlite3
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,9 +14,11 @@ from .config import Config, ConfigError, load_config
 from .notify import flush
 from .replay import replay
 from .rules import RuleSet
+from .controls import budget_reason
+from .intake import manual_trigger, trigger
 from .investigate import (
     MAX_QUESTION, InvestigatorDeps, ManualError, check_question, check_target, enabled as investigator_enabled,
-    render_cli, run_manual, run_pending,
+    manual_request, render_cli, render_skipped,
 )
 from .llm import AnthropicToolClient
 from .runner import build_runtime, collect_cycle, digest_cycle, run_forever
@@ -23,6 +26,8 @@ from .services import OpenRCProbe, tier1_cycle
 from .state import State
 from .suggest import render_config, suggest_sources
 from .update import run_update
+from .worker import claim, execute, run_next_in_process
+from .worker import main as worker_main
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -59,6 +64,10 @@ def _parser() -> argparse.ArgumentParser:
     target.add_argument("--source", metavar="NAME", help="a source name from the config")
     target.add_argument("--cluster", metavar="ID", help="a cluster id from a digest, like c0123abcd")
     i.add_argument("--question", metavar="TEXT", help=f"what you want to know, at most {MAX_QUESTION} characters")
+    w = sub.add_parser("investigate-worker", help="internal: run one claimed investigation (started by the service or the CLI)")
+    w.add_argument("config")
+    w.add_argument("id")
+    w.add_argument("run_token")
     return p
 
 
@@ -106,10 +115,11 @@ def _once(cycle: str, path: str) -> int:
         if rt.investigator is None:
             print("investigator is not enabled in this config")
         ran = 0
-        while (outcome := run_pending(config, state, rt.investigator, datetime.now(timezone.utc))) is not None:
+        utc = lambda: datetime.now(timezone.utc)  # noqa: E731
+        while (result := run_next_in_process(config, state, rt.investigator, utc(), utc)) is not None:
             ran += 1
-            print(f"investigation: {outcome.status}")
-        print(f"{ran} pending investigations run")
+            print(f"investigation: {result.status}" + (f"/{result.outcome}" if result.outcome else f": {result.reason}"))
+        print(f"{ran} queued investigations run")
     delivered = flush(state, rt.notifier)
     print(f"{delivered} notifications delivered, {len(state.outbox_pending())} still queued, {len(state.open_alerts())} alerts open")
     state.close()
@@ -127,7 +137,11 @@ def build_manual_deps(config: Config, api_key: str) -> InvestigatorDeps:
 
 
 def _investigate(args: argparse.Namespace) -> int:
-    """Exit 0 when a note was produced, 1 when the run ended without one, 2 on a usage or config error."""
+    """Exit 0 when a verdict was produced (or the request was queued), 1 when the run ended without one, 2 on a usage or config error.
+
+    Until the CLI starts a worker process (Task 12) the run happens here: the request goes through intake as a
+    manual trigger, is claimed as owner "cli", and runs in this process. The question is passed in memory only.
+    """
     if os.geteuid() == 0:
         # Before anything is opened: root would create the database's -wal and -shm files as root
         # (the service then cannot open them) and would read logs with more rights than the service has.
@@ -140,40 +154,71 @@ def _investigate(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    state = None
+    inv_id = None
     try:
         check_question(args.question)
         config = load_config(Path(args.config))
         if not investigator_enabled(config):
             print("logwatch: the investigator is not enabled: add an investigator: block with enabled: true to the config", file=sys.stderr)
             return 2
-        assert config.investigator is not None
-        key = os.environ.get(config.investigator.api_key_env)
+        ic = config.investigator
+        assert ic is not None
+        key = os.environ.get(ic.api_key_env)
         if not key:
-            print(f"logwatch: environment variable {config.investigator.api_key_env} is not set (investigator key)", file=sys.stderr)
+            print(f"logwatch: environment variable {ic.api_key_env} is not set (investigator key)", file=sys.stderr)
             return 2
         check_target(config, args.source, args.cluster)
         deps = build_manual_deps(config, key)
         # A longer busy timeout than the service's: it may be writing while this runs. Every State
         # call is its own short transaction, and none is open during the model call.
         state = State(Path(config.state_dir) / "logwatch.db", busy_timeout_s=10.0)
-        try:
-            inv, outcome = run_manual(
-                config, state, deps, datetime.now(timezone.utc),
-                source=args.source, cluster=args.cluster, question=args.question,
-            )
-        finally:
-            state.close()
+        now = datetime.now(timezone.utc)
+        signature, source, title, payload, suspicious = manual_request(config, state, now, source=args.source, cluster=args.cluster)
+        if args.question and state.running():
+            # A queued row could only carry the question by storing it.
+            print("logwatch: another investigation is running; try again", file=sys.stderr)
+            return 2
+        res = trigger(config, state, replace(manual_trigger(signature, source, title, payload), suspicious=suspicious), now)
+        if res.id is None:
+            print(f"logwatch: could not record the request ({res.reason})", file=sys.stderr)
+            return 1
+        inv = state.get_investigation(res.id)
+        assert inv is not None
+        if res.status != "queued":
+            detail = budget_reason(config, state, now) if res.reason in ("budget", "max_per_day") else ""
+            print(render_skipped(inv, detail or ""))
+            return 1
+        token = claim(state, inv, "cli", ic.max_seconds, now)
+        if token is None:
+            if args.question:
+                state.set_status(inv.id, "skipped", "busy", now)
+                print("logwatch: another investigation is running; try again", file=sys.stderr)
+                return 2
+            print(f"Investigation queued as #{inv.id}; the service will run it.")
+            return 0
+        inv_id = inv.id
+        result = execute(config, state, deps, inv.id, token, question=args.question)
+        inv = state.get_investigation(inv.id) or inv
     except ManualError as e:
         print(f"logwatch: {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("logwatch: interrupted; the request is recorded as no_note:interrupted", file=sys.stderr)
+        if state is not None and inv_id is not None:
+            try:
+                state.fail(inv_id, "interrupted", datetime.now(timezone.utc))
+            except sqlite3.Error:
+                pass
+        print("logwatch: interrupted; the request is recorded as failed: interrupted", file=sys.stderr)
         return 1
     except sqlite3.Error as e:
         print(f"logwatch: state database: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
-    print(render_cli(inv, outcome))
-    return 0 if outcome.note is not None else 1
+    finally:
+        if state is not None:
+            state.close()
+    print(render_cli(inv, result))
+    return 0 if result.outcome == "complete" else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "investigate":
             return _investigate(args)
+        if args.command == "investigate-worker":
+            return worker_main([args.config, args.id, args.run_token])
         if args.command == "once":
             return _once(args.cycle, args.config)
         if args.command == "suggest-config":

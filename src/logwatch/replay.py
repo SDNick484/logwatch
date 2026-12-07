@@ -7,19 +7,15 @@ A fixture is a directory with one `fixture.json`:
             {match, category, severity, summary, suspicious_content}: the scripted
             model applies the first entry whose `match` text appears in a cluster;
             unmatched clusters are answered as benign.
-  investigator  optional list of Messages API responses ({content, stop_reason, usage}) that a
-            scripted investigator returns in order, one per model call; when set, the
-            investigator block is enabled and pending investigations run after every step
   advance_s seconds between steps (default 120)
   steps     list of {probe?, append?, rotate?, append_after?, access?}
             append / append_after: [{file, repeat, line}]
             rotate: [file]  (renamed to file.1, new empty file created)
             access: [{repeat, item}]  Cloudflare Access API result items
             probe: one ScriptedProbe cycle
-  expected  {alerts?, open_alerts?, findings?, digest_contains?, digest_absent?, digest_severity?,
-             notes_contain?, notes_absent?, investigations?, model_absent?}
-            notes_*: text of the "Note: ..." notifications; investigations: [[signature, status]];
-            model_absent: text that must not appear in any investigator request or audit file
+  expected  {alerts?, open_alerts?, findings?, digest_contains?, digest_absent?, digest_severity?}
+
+The investigator is not run here; its fixtures replay through replay_investigation (Task 13).
 """
 from __future__ import annotations
 
@@ -32,8 +28,7 @@ from pathlib import Path
 import httpx
 
 from .cloudflare import fetch_access_events
-from .config import Config, InvestigatorConfig, LLMConfig, LogFile, NotifyConfig, Source
-from .investigate import InvestigatorDeps, run_pending
+from .config import Config, LLMConfig, LogFile, NotifyConfig, Source
 from .notify import MemoryNotifier, flush
 from .rules import RuleSet
 from .runner import collect_cycle, digest_cycle
@@ -66,20 +61,6 @@ class ScriptedLLM:
                 }
             )
         return json.dumps(out)
-
-
-class ScriptedInvestigator:
-    """Returns scripted responses in order and keeps every request body it was sent."""
-
-    def __init__(self, script: list[dict]):
-        self._script = list(script)
-        self.bodies: list[str] = []
-
-    def create(self, body: dict, timeout: float) -> dict:
-        self.bodies.append(json.dumps(body))
-        if not self._script:
-            return {"content": "out of script", "stop_reason": "end_turn"}
-        return self._script.pop(0)
 
 
 def _write(paths: dict[str, Path], ops: list[dict] | None) -> None:
@@ -120,17 +101,11 @@ def replay(fixture_dir: Path, rules_path: Path) -> list[str]:
             rules_path=str(rules_path),
             llm=LLMConfig(spec.get("llm") is not None, "http://fixture.invalid", "fixture-model", "UNUSED"),
             notify=NotifyConfig("http://fixture.invalid", "UNUSED", "fixture"),
-            investigator=(
-                InvestigatorConfig(enabled=True, base_url="http://fixture.invalid", api_key_env="UNUSED")
-                if spec.get("investigator") is not None else None
-            ),
         )
         state = State(root / "state" / "replay.db")
         rules = RuleSet.load(Path(rules_path))
         steps = spec.get("steps", [])
         probe = ScriptedProbe([s.get("probe", {}) for s in steps])
-        model = ScriptedInvestigator(spec["investigator"]) if spec.get("investigator") is not None else None
-        deps = InvestigatorDeps(client=model, probe=probe, rules=rules, clock=lambda: 0.0) if model else None
 
         now = T0
         collect_cycle(config, state, rules, now)  # first sight of every file
@@ -143,34 +118,16 @@ def replay(fixture_dir: Path, rules_path: Path) -> list[str]:
             _write(paths, step.get("append_after"))
             tier1_cycle(config, state, probe, now)
             collect_cycle(config, state, rules, now, cf_fetch=_access_fetch(step["access"]) if "access" in step else None)
-            run_pending(config, state, deps, now)
             probe.advance()
 
         now += timedelta(seconds=step_s)
         client = ScriptedLLM(spec["llm"]) if spec.get("llm") is not None else None
-        digest = digest_cycle(config, state, client, now, investigator=deps).read_text()
+        digest = digest_cycle(config, state, client, now).read_text()
         notifier = MemoryNotifier()
         flush(state, notifier)
 
         problems: list[str] = []
         alerts = [[t, sev] for t, _, sev in notifier.sent if t != "Daily digest"]
-        notes = "\n".join(m for t, m, _ in notifier.sent if t.startswith("Note: "))
-        for text in expected.get("notes_contain", []):
-            if text not in notes:
-                problems.append(f"notes_contain: {text!r} is missing from the notes")
-        for text in expected.get("notes_absent", []):
-            if text in notes:
-                problems.append(f"notes_absent: {text!r} appears in the notes")
-        if "investigations" in expected:
-            got = [[r.signature, r.status] for r in state.investigations_finished(T0 - timedelta(days=1))]
-            if got != expected["investigations"]:
-                problems.append(f"investigations: expected {expected['investigations']}, got {got}")
-        sent = (model.bodies if model else []) + [
-            p.read_text() for p in sorted((root / "state" / "audit" / "investigations").glob("*.json"))
-        ]
-        for text in expected.get("model_absent", []):
-            if any(text in body for body in sent):
-                problems.append(f"model_absent: {text!r} reached the investigator or its audit file")
         if "alerts" in expected and alerts != expected["alerts"]:
             problems.append(f"alerts: expected {expected['alerts']}, got {alerts}")
         open_alerts = [list(a) for a in state.open_alerts()]

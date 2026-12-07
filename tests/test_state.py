@@ -137,25 +137,24 @@ def test_new_tables_are_added_to_an_existing_database(tmp_path):
 
 def test_investigation_lifecycle(tmp_path):
     s = _state(tmp_path)
-    a = s.request_investigation("tier1:app", "tier1", "app", "Service down: app", {"alert": "x"}, NOW, 3600)
-    assert s.request_investigation("tier1:app", "tier1", "app", "Restart loop: app", {}, NOW + timedelta(minutes=5), 3600) is None
-    assert [i.id for i in s.pending_investigations(("tier1",))] == [a]
-    assert s.pending_investigations(("cluster",)) == []
-    s.start_investigation(a, NOW)
-    assert s.investigations_started(NOW - timedelta(hours=1)) == 1
-    s.finish_investigation(a, "done", NOW, {"cause": "c"}, 10, 2)
-    (row,) = s.investigations_finished(NOW - timedelta(hours=1))
-    assert (row.status, row.note, row.input_tokens, row.payload, row.requested) == ("done", {"cause": "c"}, 10, {"alert": "x"}, NOW)
-    assert s.investigations_finished(NOW + timedelta(seconds=1)) == []
+    a = s.add_investigation("tier1:app", "tier1", "app", "Service down: app", {"alert": "x"}, NOW, status="queued")
+    assert [i.id for i in s.queued()] == [a]
+    assert s.claim(a, "tok", "service", NOW + timedelta(minutes=3), NOW)
+    assert s.started_since(NOW - timedelta(hours=1)) == 1
+    assert s.finish(a, "tok", status="done", reason="", outcome="complete", now=NOW, verdict={"cause": "c"},
+                    input_tokens=10, output_tokens=2)
+    (row,) = s.finished_since(NOW - timedelta(hours=1))
+    assert (row.status, row.verdict, row.input_tokens, row.payload, row.requested) == ("done", {"cause": "c"}, 10, {"alert": "x"}, NOW)
+    assert s.finished_since(NOW + timedelta(seconds=1)) == []
     s.prune_investigations(NOW + timedelta(days=1))
     assert s.get_investigation(a) is None
 
 
 def test_skipped_request_is_finished_at_once(tmp_path):
     s = _state(tmp_path)
-    s.request_investigation("c12345678", "cluster", "app", "t", {}, NOW, 60, status="skipped:suspicious")
-    assert s.pending_investigations(("cluster",)) == []
-    assert [i.status for i in s.investigations_finished(NOW)] == ["skipped:suspicious"]
+    s.add_investigation("c12345678", "cluster", "app", "t", {}, NOW, status="skipped", reason="suspicious")
+    assert s.queued() == []
+    assert [(i.status, i.reason) for i in s.finished_since(NOW)] == [("skipped", "suspicious")]
 
 
 def test_cluster_history_and_pruning(tmp_path):
@@ -267,7 +266,6 @@ def test_migrates_v1_rows(tmp_path):
     expected = [("queued", "", ""), ("done", "", "complete"), ("skipped", "budget", ""), ("failed", "max_turns", "")]
     s = State(path)
     assert view(s) == expected
-    assert s.get_investigation(3, legacy=True).status == "skipped:budget"  # shim view reads the old strings
     assert s.get_investigation(3).status == "skipped"
     assert s.get_investigation(3).note is None and s.get_investigation(2).note == {"cause": "c"}
     s.close()

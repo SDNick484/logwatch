@@ -116,8 +116,8 @@ class Investigation:
     title: str
     payload: dict
     requested: datetime
-    status: str  # queued, running, done, failed, or skipped (the legacy shim paths return the old strings)
-    note: dict | None = None  # legacy rows only (kept in this position: the old tests build rows positionally)
+    status: str  # queued, running, done, failed, or skipped
+    note: dict | None = None  # rows the first investigator wrote; read by the digest until it renders verdicts
     input_tokens: int = 0
     output_tokens: int = 0
     reason: str = ""
@@ -168,23 +168,12 @@ def _ts(v: float | None) -> datetime | None:
     return datetime.fromtimestamp(v, timezone.utc) if v is not None else None
 
 
-def _legacy_status(status: str, reason: str) -> str:
-    """The first investigator's status string for a row: pending, done, skipped:<why>, or no_note:<why>."""
-    if status in ("queued", "running"):
-        return "pending"
-    if status == "skipped":
-        return f"skipped:{reason}"
-    if status == "failed":
-        return f"no_note:{reason}"
-    return status
-
-
-def _investigation(row: tuple, legacy: bool = False) -> Investigation:
+def _investigation(row: tuple) -> Investigation:
     (id_, sig, kind, source, title, payload, requested, status, reason, outcome, owner, pid, token, deadline,
      alert_id, retry_of, verdict, report_path, transcript_path, tin, tout, cost, note) = row
     return Investigation(
         id_, sig, kind, source, title, json.loads(payload), datetime.fromtimestamp(requested, timezone.utc),
-        _legacy_status(status, reason) if legacy else status, json.loads(note) if note else None, tin, tout,
+        status, json.loads(note) if note else None, tin, tout,
         reason, outcome, owner, pid, token, _ts(deadline), alert_id, retry_of,
         json.loads(verdict) if verdict else None, report_path, transcript_path, cost,
     )
@@ -457,19 +446,6 @@ class State:
             self._db.execute("ROLLBACK")
             raise
 
-    @staticmethod
-    def _split_legacy(status: str) -> tuple[str, str, str]:
-        """(status, reason, outcome) for a status string written by the first investigator."""
-        if status == "pending":
-            return "queued", "", ""
-        if status == "done":
-            return "done", "", "complete"
-        if status.startswith("skipped:"):
-            return "skipped", status[8:], ""
-        if status.startswith("no_note:"):
-            return "failed", status[8:], ""
-        return status, "", ""
-
     # investigations: one row per request
     def add_investigation(
         self, signature: str, kind: str, source: str, title: str, payload: dict, now: datetime, *,
@@ -562,28 +538,6 @@ class State:
             args.append(status)
         return [_investigation(r) for r in self._db.execute(sql + " ORDER BY id", args)]
 
-    # legacy shims over the queue columns, kept for the first investigator; Task 10 deletes them
-    def request_investigation(
-        self, signature: str, kind: str, source: str, title: str, payload: dict, now: datetime,
-        cooldown_s: int, status: str = "pending",
-    ) -> int | None:
-        """Insert a request unless the signature has a row younger than the cool-down, whatever its status."""
-        recent = self._db.execute(
-            "SELECT 1 FROM investigations WHERE signature=? AND requested>?",
-            (signature, now.timestamp() - cooldown_s),
-        ).fetchone()
-        if recent:
-            return None
-        st, reason, _ = self._split_legacy(status)
-        return self.add_investigation(signature, kind, source, title, payload, now, status=st, reason=reason)
-
-    def add_manual_investigation(self, signature: str, source: str, title: str, payload: dict, now: datetime) -> int:
-        """Insert a request the owner made by hand. The cool-down does not apply; the caps still do.
-
-        Kind manual is never picked up by the service loop (it asks for tier1, finding, or cluster).
-        """
-        return self.add_investigation(signature, "manual", source, title, payload, now, status="queued")
-
     def cluster_investigation_payload(self, cluster_id: str) -> dict | None:
         """The payload of the newest queued investigation of a cluster: its template, count, and kept samples."""
         row = self._db.execute(
@@ -592,41 +546,17 @@ class State:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def pending_investigations(self, kinds: tuple[str, ...]) -> list[Investigation]:
-        marks = ",".join("?" * len(kinds))
-        rows = self._db.execute(
-            f"SELECT {_INV_COLS} FROM investigations WHERE status='queued' AND kind IN ({marks}) ORDER BY id", kinds
-        )
-        return [_investigation(r, legacy=True) for r in rows]
-
-    def get_investigation(self, id: int, legacy: bool = False) -> Investigation | None:
-        """One row. legacy=True (old investigator call sites; Task 10 removes it) reports status as the old string."""
+    def get_investigation(self, id: int) -> Investigation | None:
         row = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE id=?", (id,)).fetchone()
-        return _investigation(row, legacy) if row else None
+        return _investigation(row) if row else None
 
-    def start_investigation(self, id: int, now: datetime) -> None:
-        self._db.execute("UPDATE investigations SET started=? WHERE id=?", (now.timestamp(), id))
-
-    def finish_investigation(
-        self, id: int, status: str, now: datetime, note: dict | None = None, input_tokens: int = 0, output_tokens: int = 0
-    ) -> None:
-        st, reason, outcome = self._split_legacy(status)
-        self._db.execute(
-            "UPDATE investigations SET status=?, reason=?, outcome=?, finished=?, note=?, input_tokens=?, "
-            "output_tokens=? WHERE id=?",
-            (st, reason, outcome, now.timestamp(), json.dumps(note) if note is not None else None,
-             input_tokens, output_tokens, id),
-        )
-
-    def investigations_started(self, since: datetime) -> int:
-        return self.started_since(since)
-
-    def investigations_finished(self, since: datetime) -> list[Investigation]:
+    def finished_since(self, since: datetime) -> list[Investigation]:
+        """Rows that reached a final status (done, failed, skipped) since a time, oldest first."""
         rows = self._db.execute(
             f"SELECT {_INV_COLS} FROM investigations WHERE status NOT IN ('queued','running') AND finished>=? "
             "ORDER BY id", (since.timestamp(),),
         )
-        return [_investigation(r, legacy=True) for r in rows]
+        return [_investigation(r) for r in rows]
 
     def prune_investigations(self, before: datetime) -> None:
         self._db.execute("DELETE FROM investigations WHERE requested<?", (before.timestamp(),))

@@ -205,6 +205,8 @@ def _call_line(c: CallRecord) -> str:
     args = c.args
     shown = ", ".join(_arg_text(k, v) for k, v in args.items()) if isinstance(args, dict) else ""
     line = f"call {c.call}, {_plain(c.name, 40)}({shown})"
+    if c.result.is_error:
+        return line + ": rejected"  # a refused call's arguments stay in the transcript, never in a report
     if c.name == "read_log" and not c.result.is_error and isinstance(c.result.data, dict):
         data = c.result.data
         ranges: dict[str, list[int]] = {}

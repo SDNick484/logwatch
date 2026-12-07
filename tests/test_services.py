@@ -254,7 +254,7 @@ CTR = Source("proxy", None, "proxy-ctr", (), None)
 
 
 def requested(state):
-    return [(i.signature, i.title) for i in state.pending_investigations(("tier1",))]
+    return [(i.signature, i.title) for i in state.queued() if i.kind == "tier1"]
 
 
 def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):

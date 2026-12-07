@@ -35,8 +35,12 @@ def rows(state):
     return [(r.status, r.reason) for r in (state.get_investigation(i) for i in range(1, n + 1))]
 
 
+def started(state, id_, now=NOW):
+    state._db.execute("UPDATE investigations SET started=? WHERE id=?", (now.timestamp(), id_))
+
+
 def mark_ran(state, id_, now=NOW):
-    state.start_investigation(id_, now)
+    started(state, id_, now)
     state._db.execute("UPDATE investigations SET status='done' WHERE id=?", (id_,))
 
 
@@ -145,7 +149,7 @@ def test_max_per_day(tmp_path):
     config, state = setup(tmp_path, max_per_day=2)
     ids = [trigger(config, state, t1(f"s{i}"), NOW + timedelta(hours=i)) for i in range(2)]
     for r in ids:
-        state.start_investigation(r.id, NOW)
+        started(state, r.id)
     res = trigger(config, state, t1("s9"), NOW + timedelta(hours=3))
     assert (res.status, res.reason) == ("skipped", "max_per_day")
     assert state.outbox_pending() == []  # max_per_day is not a budget notice
@@ -175,7 +179,7 @@ def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):
 def test_max_per_day_and_spent_dollars_is_a_budget_skip_with_one_notice(tmp_path):
     config, state = setup(tmp_path, max_per_day=1)
     first = trigger(config, state, t1("s0"), NOW)
-    state.start_investigation(first.id, NOW)
+    started(state, first.id)
     state.add_usage(NOW, "investigate", "m", {}, "a", cost_usd=5.0)
     out = [trigger(config, state, t1(f"s{i}"), NOW + timedelta(minutes=i)) for i in (1, 2)]
     assert [(r.status, r.reason) for r in out] == [("skipped", "budget")] * 2
