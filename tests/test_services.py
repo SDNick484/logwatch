@@ -262,6 +262,8 @@ def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):
     state, sent = run(tmp_path, replace(cfg(APP), investigator=ON), script, step_s=60)
     assert ("Restart loop: app", "high") in sent and ("Service down: app", "high") in sent
     assert requested(state) == [("tier1:app", "Service down: app")]
+    rows = [state.get_investigation(i) for i in (1, 2)]
+    assert [(r.status, r.reason) for r in rows] == [("queued", ""), ("skipped", "coalesced:1")]
 
 
 def test_container_down_and_named_oom_request_investigations(tmp_path):

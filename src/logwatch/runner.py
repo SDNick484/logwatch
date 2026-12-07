@@ -20,7 +20,8 @@ from .cloudflare import fetch_access_events
 from .cluster import Cluster, cluster
 from .config import Config, ConfigError
 from .events import Event
-from .investigate import InvestigatorDeps, enabled as investigator_enabled, request_cluster, request_finding, run_clusters, run_pending
+from .intake import cluster_trigger, finding_trigger, trigger
+from .investigate import InvestigatorDeps, enabled as investigator_enabled, run_pending
 from .llm import AnthropicClient, AnthropicToolClient, Classification, LLMClient, classify
 from .notify import HomeAssistantNotifier, Notifier, enqueue, flush
 from .parse import parse_line
@@ -70,10 +71,10 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
     state.add_findings(findings, now)
     for f in findings:
         if f.severity == "high":
-            state.log_alert("finding", f.source, f"finding:{f.rule}:{f.subject}", "high",
+            alert_id = state.log_alert("finding", f.source, f"finding:{f.rule}:{f.subject}", "high",
                             f"{f.rule}: {f.subject}", f.summary, now)
             enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")
-            request_finding(config, state, f, now)
+            trigger(config, state, finding_trigger(f, alert_id), now)
     state.add_remainder(remainder)
     return remainder
 
@@ -124,7 +125,7 @@ def _investigate_clusters(
     config: Config, state: State, deps: InvestigatorDeps | None, clusters: list[Cluster],
     classifications: list[Classification] | None, now: datetime,
 ) -> None:
-    """High, non-benign clusters get an investigation; suspicious ones are recorded as skipped."""
+    """High, non-benign clusters are triggered (queued, not run); suspicious ones are recorded as skipped."""
     if deps is None or not investigator_enabled(config) or not classifications:
         return
     by_id = {c.cluster_id: c for c in classifications}
@@ -133,8 +134,7 @@ def _investigate_clusters(
         if k is None or k.severity != "high" or k.category == "benign":
             continue
         flagged = deps.rules is not None and any(deps.rules.text_matches(SUSPICIOUS_RULE, t) for t in (c.template, *c.samples))
-        request_cluster(config, state, c, now, suspicious=k.suspicious_content or flagged)
-    run_clusters(config, state, deps, now)
+        trigger(config, state, cluster_trigger(c, k.severity, suspicious=k.suspicious_content or flagged), now)
 
 
 def _prune(config: Config, state: State, now: datetime) -> None:

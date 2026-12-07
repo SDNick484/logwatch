@@ -11,11 +11,11 @@ import pytest
 from logwatch import cli
 from logwatch.cluster import Cluster
 from logwatch.events import Finding
-from logwatch.investigate import InvestigatorDeps, request_cluster
+from logwatch.investigate import InvestigatorDeps
 from logwatch.runner import digest_cycle
 from logwatch.services import ScriptedProbe
 from logwatch.state import State
-from test_investigate import LOG_LINES, PLANTED, RULES, SECRETS, Script, note, resp, use
+from test_investigate import LOG_LINES, PLANTED, RULES, SECRETS, Script, note, request_cluster, resp, use
 
 ROOT = Path(__file__).resolve().parent.parent
 CID = "c0000000a"

@@ -129,11 +129,11 @@ def test_once_investigate_runs_the_pending_queue(tmp_path, capsys, monkeypatch):
     from datetime import datetime, timezone
 
     from logwatch.config import load_config
-    from logwatch.investigate import request_tier1
+    from logwatch.intake import tier1_trigger, trigger
     from logwatch.state import State
 
     s = State(state_dir / "logwatch.db")
-    request_tier1(load_config(cfg), s, "dinner-app", "Service down: dinner-app", "m", datetime.now(timezone.utc))
+    trigger(load_config(cfg), s, tier1_trigger("dinner-app", "service_down", "Service down: dinner-app", "m", None), datetime.now(timezone.utc))
     s.close()
     import logwatch.notify as notify
 

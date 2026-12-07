@@ -30,9 +30,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from .cluster import Cluster
 from .config import Config, Source
-from .events import Finding
+from .controls import budget_reason
 from .llm import LoopLimits, ToolClient, run_tool_loop
 from .notify import MAX_MESSAGE_CHARS, enqueue
 from .report import NOTE_WARNING, SUSPICIOUS_RULE, _code, _plain
@@ -44,7 +43,7 @@ if TYPE_CHECKING:
     from .services import ServiceProbe
 
 STALE_AFTER = timedelta(minutes=30)
-QUEUED_KINDS = ("tier1", "finding")  # run by the loop after flush; clusters run inside the digest
+QUEUED_KINDS = ("tier1", "finding", "cluster")  # queued by intake, run by the loop after flush
 WARNING = NOTE_WARNING
 NO_EVIDENCE = "no verified evidence"
 LABEL = "Written by a model from redacted log excerpts; check before acting."
@@ -92,41 +91,6 @@ class Outcome:
 
 def enabled(config: Config) -> bool:
     return config.investigator is not None and config.investigator.enabled
-
-
-# -- requests -------------------------------------------------------------------------
-
-def request(
-    config: Config, state: State, signature: str, kind: str, source: str, title: str, payload: dict,
-    now: datetime, status: str = "pending",
-) -> int | None:
-    """Queue an investigation, once per signature per cool-down. Never raises."""
-    if not enabled(config):
-        return None
-    try:
-        return state.request_investigation(
-            signature, kind, source, title, payload, now, config.investigator.cooldown_s, status  # type: ignore[union-attr]
-        )
-    except Exception as e:  # noqa: BLE001 - a failed request must never cost the alert or the cycle
-        print(f"logwatch: could not queue an investigation: {type(e).__name__}: {e}", file=sys.stderr)
-        return None
-
-
-def request_tier1(config: Config, state: State, source: str, title: str, message: str, now: datetime) -> int | None:
-    """A crash, the restart loop that follows it, and its OOM kill share one signature."""
-    return request(config, state, f"tier1:{source}", "tier1", source, title, {"alert": title, "message": message}, now)
-
-
-def request_finding(config: Config, state: State, f: Finding, now: datetime) -> int | None:
-    payload = {"finding": f.rule, "subject": f.subject, "count": f.count, "summary": f.summary, "samples": list(f.samples)}
-    return request(config, state, f"finding:{f.rule}:{f.source}:{f.subject}", "finding", f.source, f"{f.rule}: {f.subject}", payload, now)
-
-
-def request_cluster(config: Config, state: State, c: Cluster, now: datetime, suspicious: bool) -> int | None:
-    """A suspicious cluster is recorded as skipped: its text addresses an AI reader, so no model with tools sees it."""
-    payload = {"cluster_id": c.id, "template": c.template, "count": c.count, "samples": list(c.samples)}
-    status = "skipped:suspicious" if suspicious else "pending"
-    return request(config, state, c.id, "cluster", c.source, f"Cluster {c.id} in {c.source}", payload, now, status)
 
 
 # -- the note -------------------------------------------------------------------------
@@ -222,23 +186,6 @@ def _flags(rules: RuleSet | None) -> Callable[[str], bool]:
     if rules is None:
         return lambda text: False
     return lambda text: rules.text_matches(SUSPICIOUS_RULE, text)
-
-
-def budget_reason(config: Config, state: State, now: datetime) -> str | None:
-    """Why no investigation may start now (a daily cap or max_per_day is reached), or None."""
-    ic = config.investigator
-    if ic is None:
-        return None
-    day_ago = now - timedelta(hours=24)
-    tin, tout = state.usage_totals("investigate", day_ago)
-    started = state.investigations_started(day_ago)
-    if tin >= ic.daily_input_tokens:
-        return f"the daily input token cap is reached ({tin} of {ic.daily_input_tokens} tokens in the last 24 hours)"
-    if tout >= ic.daily_output_tokens:
-        return f"the daily output token cap is reached ({tout} of {ic.daily_output_tokens} tokens in the last 24 hours)"
-    if started >= ic.max_per_day:
-        return f"max_per_day is reached ({started} of {ic.max_per_day} investigations started in the last 24 hours)"
-    return None
 
 
 def run_investigation(
@@ -341,19 +288,6 @@ def run_pending(config: Config, state: State, deps: InvestigatorDeps | None, now
             enqueue(state, f"Note: {inv.title}", render_message(outcome.note), "low")
         return outcome
     return None
-
-
-def run_clusters(config: Config, state: State, deps: InvestigatorDeps | None, now: datetime) -> list[Outcome]:
-    """Run the pending cluster investigations before the digest is rendered. Their notes go in the digest."""
-    if deps is None or not enabled(config):
-        return []
-    out = []
-    for inv in state.pending_investigations(("cluster",)):
-        if now - inv.requested > STALE_AFTER:
-            _finish(state, inv, now, Outcome("skipped:stale"))
-            continue
-        out.append(run_investigation(config, state, deps, inv, now))
-    return out
 
 
 # -- by hand: `logwatch investigate` --------------------------------------------------

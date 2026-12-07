@@ -11,9 +11,9 @@ from logwatch.cluster import Cluster
 from logwatch.config import Config, InvestigatorConfig, LLMConfig, LogFile, NotifyConfig, Source
 from logwatch.events import Finding
 from logwatch.investigate import (
-    LINK_REMOVED, NO_EVIDENCE, WARNING, InvestigatorDeps, render_message, request_cluster, request_finding,
-    request_tier1, run_investigation, run_pending, validate_note,
+    LINK_REMOVED, NO_EVIDENCE, WARNING, InvestigatorDeps, render_message, run_investigation, run_pending, validate_note,
 )
+from logwatch.intake import cluster_trigger, finding_trigger, tier1_trigger, trigger
 from logwatch.llm import AnthropicToolClient
 from logwatch.notify import MemoryNotifier, flush
 from logwatch.report import render_digest
@@ -93,21 +93,18 @@ def crash(config, state, now=NOW):
     return probe
 
 
-# -- requests and the cool-down --------------------------------------------------------
+# -- requests (through intake) --------------------------------------------------------
 
-def test_one_request_per_signature_per_cooldown(tmp_path):
-    config, state = setup(tmp_path, cooldown_s=3600)
-    assert request_tier1(config, state, "app", "Service down: app", "m", NOW) is not None
-    assert request_tier1(config, state, "app", "Restart loop: app", "m", NOW + timedelta(minutes=59)) is None
-    assert request_tier1(config, state, "db", "Service down: db", "m", NOW) is not None
-    assert request_tier1(config, state, "app", "Service down: app", "m", NOW + timedelta(minutes=61)) is not None
+def request_tier1(config, state, source, title, message, now):
+    return trigger(config, state, tier1_trigger(source, "service_down", title, message, None), now).id
 
 
-def test_cooldown_counts_rows_whatever_their_status(tmp_path):
-    config, state = setup(tmp_path)
-    c = Cluster("c0000000a", "app", "x", 1, ("x",))
-    request_cluster(config, state, c, NOW, suspicious=True)
-    assert request_cluster(config, state, c, NOW + timedelta(hours=1), suspicious=False) is None
+def request_finding(config, state, f, now):
+    return trigger(config, state, finding_trigger(f, None), now).id
+
+
+def request_cluster(config, state, c, now, suspicious):
+    return trigger(config, state, cluster_trigger(c, "high", suspicious), now).id
 
 
 def test_finding_signature(tmp_path):
@@ -132,7 +129,7 @@ def test_failing_request_never_raises_out_of_the_cycles(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(state, "request_investigation", boom)
+    monkeypatch.setattr(state, "add_investigation", boom)
     crash(config, state)
     collect_cycle(config, state, RULES, NOW, cf_fetch=lambda since: [])
     assert [t for _, t, _, _ in state.outbox_pending()] == ["Service down: app"]
@@ -404,18 +401,19 @@ def test_suspicious_cluster_is_skipped(tmp_path):
     client = Script(note())
     text = digest_cycle(config, state, FakeLLM(suspicious=True), NOW, investigator=deps(client)).read_text()
     assert client.bodies == []
-    assert [r.status for r in state.investigations_finished(NOW - timedelta(days=1))] == ["skipped:suspicious"]
+    assert [(r.status, r.reason) for r in [state.get_investigation(1)]] == [("skipped", "suspicious")]
     assert "skipped:suspicious" in text
 
 
-def test_high_cluster_is_investigated_inside_the_digest(tmp_path):
+def test_high_cluster_is_queued_by_the_digest_and_run_after_it(tmp_path):
     config, state = _digest_setup(tmp_path)
     client = Script(resp(use("t1", "cluster_context", {"cluster_id": _cid()})),
                     note(evidence=[{"call": 1, "quote": "KeyError: 'basket' in checkout handler"}]))
     text = digest_cycle(config, state, FakeLLM(), NOW, investigator=deps(client)).read_text()
-    assert "## Investigation notes" in text and "Evidence, call 1: `KeyError: 'basket' in checkout handler`" in text
-    assert [t for _, t, _, _ in state.outbox_pending()] == ["Daily digest"]  # cluster notes go in the digest only
-    assert "investigate 2 calls" in text and "classify" not in text  # FakeLLM reports no usage
+    assert client.bodies == [] and "## Investigation notes" not in text  # the digest only triggers
+    assert [(r.kind, r.status) for r in state.queued()] == [("cluster", "queued")]
+    assert run_pending(config, state, deps(client), NOW).status == "done"
+    assert [t for _, t, _, _ in state.outbox_pending()] == ["Daily digest", f"Note: Cluster {_cid()} in app"]
 
 
 def _cid():
@@ -432,14 +430,13 @@ def test_other_clusters_are_not_investigated(tmp_path, severity, category):
     assert client.bodies == [] and state.investigations_finished(NOW - timedelta(days=1)) == []
 
 
-def test_failing_investigator_does_not_cost_the_digest(tmp_path, monkeypatch):
+def test_failing_trigger_does_not_cost_the_digest(tmp_path, monkeypatch):
     config, state = _digest_setup(tmp_path)
-    import logwatch.runner as runner
 
     def boom(*a, **k):
         raise RuntimeError("broken")
 
-    monkeypatch.setattr(runner, "run_clusters", boom)
+    monkeypatch.setattr(state, "add_investigation", boom)
     text = digest_cycle(config, state, FakeLLM(), NOW, investigator=deps(Script())).read_text()
     assert "KeyError" in text and [t for _, t, _, _ in state.outbox_pending()] == ["Daily digest"]
 
@@ -457,8 +454,8 @@ def test_usage_rows_for_each_investigator_call(tmp_path):
 
 def test_daily_input_cap_records_budget(tmp_path):
     config, state = setup(tmp_path, daily_input_tokens=1000)
-    state.add_usage(NOW - timedelta(hours=23), "investigate", "m", {"input_tokens": 1000}, "x")
     crash(config, state)
+    state.add_usage(NOW - timedelta(hours=23), "investigate", "m", {"input_tokens": 1000}, "x")
     client = Script(note())
     assert run_pending(config, state, deps(client), NOW).status == "skipped:budget" and client.bodies == []
 
