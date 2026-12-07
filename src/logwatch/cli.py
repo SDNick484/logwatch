@@ -57,7 +57,7 @@ def _parser() -> argparse.ArgumentParser:
     u.add_argument("--initd-dir", default="/etc/init.d")
     i = sub.add_parser(
         "investigate",
-        help="run the investigator once on a source or a cluster and print its note (run as the logwatch user)",
+        help="investigate a source or a cluster now and print the verdict (run as the logwatch user)",
     )
     i.add_argument("config")
     target = i.add_mutually_exclusive_group(required=True)
@@ -127,7 +127,7 @@ def _once(cycle: str, path: str) -> int:
 
 
 def build_manual_deps(config: Config, api_key: str) -> InvestigatorDeps:
-    """The investigator's dependencies for a hand-run request. No notifier: nothing is sent."""
+    """The investigator's dependencies for a hand-run request. The run queues its own notification in the outbox."""
     assert config.investigator is not None
     return InvestigatorDeps(
         client=AnthropicToolClient(config.investigator.base_url, api_key),
@@ -204,12 +204,16 @@ def _investigate(args: argparse.Namespace) -> int:
         print(f"logwatch: {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        recorded = "not recorded"
         if state is not None and inv_id is not None:
             try:
-                state.fail(inv_id, "interrupted", datetime.now(timezone.utc))
+                state.fail(inv_id, "interrupted", datetime.now(timezone.utc))  # only while it is still running
+                row = state.get_investigation(inv_id)
+                if row is not None:
+                    recorded = f"recorded as {row.status}: {row.reason or row.outcome}"
             except sqlite3.Error:
                 pass
-        print("logwatch: interrupted; the request is recorded as failed: interrupted", file=sys.stderr)
+        print(f"logwatch: interrupted; the request is {recorded}", file=sys.stderr)
         return 1
     except sqlite3.Error as e:
         print(f"logwatch: state database: {type(e).__name__}: {e}", file=sys.stderr)

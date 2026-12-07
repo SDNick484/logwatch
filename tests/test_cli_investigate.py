@@ -427,3 +427,15 @@ def test_a_running_service_holding_the_write_lock_briefly_does_not_fail_the_run(
         t.join()
         holder.close()
     assert code == 0 and "Cause:" in out
+
+
+def test_ctrl_c_after_the_finish_prints_the_recorded_status(env, run, monkeypatch):
+    import logwatch.worker as worker
+
+    def interrupt(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker, "enqueue", interrupt)
+    code, out, err, _ = run(env, ["--source", "app"], Script(*good()))
+    assert code == 1 and "recorded as done: complete" in err
+    assert env.manual()[0].outcome == "complete"

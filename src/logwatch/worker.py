@@ -100,7 +100,31 @@ def execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, r
 
     question: the owner's words for a manual request. Never stored: it is redacted and escaped into the
     first message and so appears, in that form only, in the transcript.
+
+    Any unexpected error fails the row with error:<Type> through the compare-and-set, so a row this worker
+    holds is never left running.
     """
+    try:
+        return _execute(config, state, deps, inv_id, run_token, question, now)
+    except Exception as e:  # noqa: BLE001 - the last line of defence for the queue
+        print(f"logwatch: investigation {inv_id} failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return fail_own(state, inv_id, run_token, f"error:{type(e).__name__}")
+
+
+def fail_own(state: State, inv_id: int, run_token: str, reason: str) -> RunResult:
+    """Fail a row this worker holds (compare-and-set). Fenced when it no longer holds it."""
+    try:
+        ok = state.finish(inv_id, run_token, status="failed", reason=reason, outcome="", now=utcnow())
+    except sqlite3.Error as e:
+        print(f"logwatch: investigation {inv_id}: could not record the failure: {type(e).__name__}: {e}", file=sys.stderr)
+        ok = False
+    if not ok:
+        return _fenced()
+    return RunResult("failed", reason, "", None, "", "", 0, 0, 0.0)
+
+
+def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, run_token: str,
+             question: str | None, now: Callable[[], datetime]) -> RunResult:
     inv = state.get_investigation(inv_id)
     if inv is None or inv.status != "running" or inv.run_token != run_token or not run_token:
         return _fenced()
@@ -143,6 +167,12 @@ def execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, r
             return "kill_switch"
         if inv.deadline is not None and now() >= inv.deadline:
             return "deadline"
+        try:
+            row = state.get_investigation(inv.id)
+        except sqlite3.Error:
+            return None  # a busy database is not a reason to stop; the finish decides
+        if row is None or row.status != "running" or row.run_token != run_token:
+            return "fenced"  # taken away (recovered, timed out, killed): stop spending
         return None
 
     first = first_message(config, inv, outbound, question)
@@ -175,20 +205,26 @@ def execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, r
     # with the same stand-ins the model saw.
     shown = replace(inv, title=outbound.clean(inv.title))
 
-    status = "done"
-    try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(render_report(shown, verdict, outcome, records, tokens, cost), encoding="utf-8")
-    except OSError as e:
-        print(f"logwatch: investigation {inv.id}: could not write the report: {e}", file=sys.stderr)
-        status, reason, outcome, report = "failed", "error:report_write", "", ""
+    status, report = "done", ""
+    if loop.reason == "fenced":
+        ok = False  # the row is no longer ours: no report, no finish, nothing sent
+        status, outcome = "", ""
     else:
-        report = str(report_path)
-
+        try:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(render_report(shown, verdict, outcome, records, tokens, cost), encoding="utf-8")
+            report = str(report_path)
+        except OSError as e:
+            print(f"logwatch: investigation {inv.id}: could not write the report: {e}", file=sys.stderr)
+            status, reason, outcome = "failed", "error:report_write", ""
+        except Exception as e:  # noqa: BLE001 - a rendering bug fails the row, never strands it
+            print(f"logwatch: investigation {inv.id}: could not render the report: {type(e).__name__}: {e}", file=sys.stderr)
+            status, reason, outcome = "failed", f"error:{type(e).__name__}", ""
     finished = now()
-    ok = _finish(state, inv, run_token, status=status, reason=reason, outcome=outcome, now=finished,
-                 verdict=verdict if status == "done" else None, report_path=report, transcript_path=str(transcript_path),
-                 input_tokens=tokens[0], output_tokens=tokens[1], cost_usd=cost)
+    if loop.reason != "fenced":
+        ok = _finish(state, inv, run_token, status=status, reason=reason, outcome=outcome, now=finished,
+                     verdict=verdict if status == "done" else None, report_path=report,
+                     transcript_path=str(transcript_path), input_tokens=tokens[0], output_tokens=tokens[1], cost_usd=cost)
     if not ok and report:
         try:
             report_path.unlink()  # a superseded run leaves no report that nothing points to
@@ -233,17 +269,21 @@ def execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, r
                        tokens[0], tokens[1], cost, records, not ok)
     if not ok or status != "done":
         return result
+    # The row is finished: from here a failure costs only what failed. Memory and the message are independent.
     try:
         rule_names = deps.rules.names() if deps.rules is not None else set()
         row = memory_row(inv, verdict, outcome, rule_names, {s.name for s in config.sources}, start.date().isoformat(),
                          flagged=outbound.flagged)
         if row is not None:
             state.add_memory(*row)
-        if outcome != "kill_switch":  # the owner stopped it; the report is on disk
+    except Exception as e:  # noqa: BLE001
+        print(f"logwatch: investigation {inv.id}: could not record memory: {type(e).__name__}: {e}", file=sys.stderr)
+    if outcome != "kill_switch":  # the owner stopped it; the report is on disk
+        try:
             title, body = render_notification(shown, verdict, outcome, report)
             enqueue(state, title, body, "low")
-    except sqlite3.Error as e:
-        print(f"logwatch: investigation {inv.id}: could not record memory or notify: {type(e).__name__}: {e}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            print(f"logwatch: investigation {inv.id}: could not queue the notification: {type(e).__name__}: {e}", file=sys.stderr)
     return result
 
 
@@ -299,35 +339,41 @@ def main(argv: list[str], env: Mapping[str, str] = os.environ, stdin: TextIO | N
     except (ValueError, ConfigError, OSError) as e:
         print(f"logwatch: investigate-worker: {e}", file=sys.stderr)
         return 2
-    if not enabled(config):
-        print("logwatch: investigate-worker: the investigator is not enabled", file=sys.stderr)
-        return 2
-    ic = config.investigator
-    assert ic is not None
     question: str | None = None
     try:
         if stdin is not None and not stdin.isatty():
             question = stdin.read(MAX_QUESTION + 1)
     except (OSError, ValueError):
         question = None
+    # From here the database is reachable: every exit fails the row this token holds, so none is stranded.
     state = State(Path(config.state_dir) / "logwatch.db", busy_timeout_s=10.0)
     try:
         inv = state.get_investigation(inv_id)
         if inv is None or inv.status != "running" or inv.run_token != token:
             print(f"logwatch: investigate-worker: investigation {inv_id} is not running under this token", file=sys.stderr)
             return 1
+        ic = config.investigator
+        if ic is None or not ic.enabled:
+            fail_own(state, inv_id, token, "error:disabled")
+            print("logwatch: investigate-worker: the investigator is not enabled", file=sys.stderr)
+            return 2
         if question is not None and len(question) > MAX_QUESTION:
-            state.finish(inv_id, token, status="failed", reason="error:question", outcome="", now=utcnow())
+            fail_own(state, inv_id, token, "error:question")
             print(f"logwatch: investigate-worker: the question is longer than {MAX_QUESTION} characters", file=sys.stderr)
             return 1
         if question is not None and not question.strip():
             question = None
         key = env.get(ic.api_key_env) or ""
-        deps = InvestigatorDeps(
-            client=AnthropicToolClient(ic.base_url, key) if key else None,
-            probe=OpenRCProbe(docker_api_url=config.docker_api_url),
-            rules=RuleSet.load(Path(config.rules_path)),
-        )
+        try:
+            deps = InvestigatorDeps(
+                client=AnthropicToolClient(ic.base_url, key) if key else None,
+                probe=OpenRCProbe(docker_api_url=config.docker_api_url),
+                rules=RuleSet.load(Path(config.rules_path)),
+            )
+        except Exception as e:  # noqa: BLE001 - a broken rules file fails this run, not the queue
+            fail_own(state, inv_id, token, f"error:{type(e).__name__}")
+            print(f"logwatch: investigate-worker: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
         result = execute(config, state, deps, inv_id, token, question=question)
     finally:
         state.close()

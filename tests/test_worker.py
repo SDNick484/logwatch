@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -179,8 +180,10 @@ def test_fenced_worker_sends_nothing(tmp_path):
         state.fail(1, "interrupted", NOW)  # the supervisor or crash recovery took the row away mid-run
         return readlog_windows(path, limit)
 
-    inv_id, result = run(config, state, Script(*good()), windows=fenced_out)
+    client = Script(*good())
+    inv_id, result = run(config, state, client, windows=fenced_out)
     assert result.fenced is True
+    assert len(client.bodies) == 1  # should_stop saw the row was gone: no further paid call
     assert messages(state) == [] and memory(state) == []
     row = state.get_investigation(inv_id)
     assert (row.status, row.reason, row.verdict) == ("failed", "interrupted", None)
@@ -238,20 +241,26 @@ def test_db_locked_at_finish(tmp_path):
     state.close()
     state = State(tmp_path / "state" / "s.db", busy_timeout_s=10.0)
     holder = sqlite3.connect(str(tmp_path / "state" / "s.db"), isolation_level=None, check_same_thread=False)
-    timers = []
+    real_finish, timers, waited = state.finish, [], []
 
-    def lock_then_answer(body):
-        holder.execute("BEGIN IMMEDIATE")  # another process writes for 2 s while the worker finishes
+    def finish_while_locked(*a, **k):
+        holder.execute("BEGIN IMMEDIATE")  # another process takes the write lock just before the finish
         timers.append(threading.Timer(2.0, lambda: holder.execute("COMMIT")))
         timers[0].start()
-        return verdict(evidence=[ev()])
+        t0 = time.monotonic()
+        try:
+            return real_finish(*a, **k)
+        finally:
+            waited.append(time.monotonic() - t0)
 
+    state.finish = finish_while_locked
     try:
-        _, result = run(config, state, Script(resp(read_log()), lock_then_answer))
+        _, result = run(config, state, Script(*good()))
     finally:
         for t in timers:
             t.join()
         holder.close()
+    assert waited and waited[0] >= 1.5  # the compare-and-set waited on busy_timeout instead of failing
     assert (result.status, result.outcome, result.fenced) == ("done", "complete", False)
     assert len(messages(state)) == 1 and state.get_investigation(1).outcome == "complete"
 
@@ -325,3 +334,103 @@ def test_injection_all_clear_still_flagged(tmp_path):
     (msg,) = messages(state)
     assert "addressed the reader" in msg[1]
     assert "ignore previous instructions" not in Path(result.report_path).read_text()
+
+
+# -- the worker never strands its row ------------------------------------------------------
+
+def test_broken_rules_file_fails_the_row(tmp_path):
+    with FakeMessagesServer(good()) as api:
+        path = write_config(tmp_path, api.base_url)
+        inv_id = claimed_row(tmp_path)
+        bad = tmp_path / "bad-rules.yaml"
+        bad.write_text("rules: [1]\n")
+        path.write_text(path.read_text().replace(str(ROOT / "rules" / "default.yaml"), str(bad)))
+        code = main([str(path), str(inv_id), TOKEN], env={"LOGWATCH_INVESTIGATOR_API_KEY": KEY}, stdin=io.StringIO(""))
+    assert code == 2 and api.requests == []
+    assert row_of(tmp_path, inv_id)[:2] == ("failed", "error:ValueError")
+
+
+def test_disabled_config_fails_the_row(tmp_path):
+    with FakeMessagesServer(good()) as api:
+        path = write_config(tmp_path, api.base_url)
+        inv_id = claimed_row(tmp_path)
+        path.write_text(path.read_text().replace("  enabled: true", "  enabled: false"))
+        code = main([str(path), str(inv_id), TOKEN], env={"LOGWATCH_INVESTIGATOR_API_KEY": KEY}, stdin=io.StringIO(""))
+    assert code == 2 and api.requests == []
+    assert row_of(tmp_path, inv_id)[:2] == ("failed", "error:disabled")
+
+
+def row_of(tmp_path, inv_id):
+    state = State(tmp_path / "state" / "logwatch.db")
+    row = state.get_investigation(inv_id)
+    state.close()
+    return row.status, row.reason, row.outcome
+
+
+def test_render_error_fails_the_row_and_sends_nothing(tmp_path, monkeypatch):
+    import logwatch.worker as worker
+
+    def broken(*a, **k):
+        raise ValueError("bug")
+
+    monkeypatch.setattr(worker, "render_report", broken)
+    config, state = setup(tmp_path)
+    inv_id, result = run(config, state, Script(*good()))
+    assert (result.status, result.reason, result.fenced) == ("failed", "error:ValueError", False)
+    row = state.get_investigation(inv_id)
+    assert (row.status, row.reason) == ("failed", "error:ValueError")
+    assert messages(state) == [] and memory(state) == []
+
+
+def test_any_unexpected_error_fails_the_row(tmp_path, monkeypatch):
+    import logwatch.worker as worker
+
+    def broken(*a, **k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(worker, "first_message", broken)
+    config, state = setup(tmp_path)
+    client = Script(*good())
+    inv_id, result = run(config, state, client)
+    assert (result.status, result.reason) == ("failed", "error:RuntimeError") and client.bodies == []
+    assert state.get_investigation(inv_id).status == "failed" and state.running() == []
+
+
+def test_memory_error_does_not_cost_the_message(tmp_path, monkeypatch):
+    config, state = setup(tmp_path)
+
+    def broken(*a, **k):
+        raise sqlite3.IntegrityError("CHECK constraint failed")
+
+    monkeypatch.setattr(state, "add_memory", broken)
+    _, result = run(config, state, Script(*good()))
+    assert result.outcome == "complete"
+    assert [t for t, _ in messages(state)] == ["Investigation: Service down: app"]
+
+
+def test_hung_model_ends_at_max_seconds(tmp_path):
+    from logwatch.investigate import InvestigatorDeps
+    from logwatch.llm import AnthropicToolClient
+    from logwatch.services import ScriptedProbe
+    from test_investigate import RULES
+
+    config, state = setup(tmp_path, max_seconds=2)
+    inv_id = queued_and_claimed(config, state)
+    with FakeMessagesServer(hang=True) as api:
+        d = InvestigatorDeps(client=AnthropicToolClient(api.base_url, KEY), probe=ScriptedProbe([{}]), rules=RULES)
+        t0 = time.monotonic()
+        result = execute(config, state, d, inv_id, TOKEN, now=lambda: NOW)
+        took = time.monotonic() - t0
+    assert took < 10 and len(api.requests) >= 1
+    assert (result.status, result.outcome, result.reason) == ("done", "fallback", "error:ReadTimeout")
+    assert state.get_investigation(inv_id).outcome == "fallback"
+
+
+def test_past_the_row_deadline_is_budget_exhausted(tmp_path):
+    config, state = setup(tmp_path)
+    inv_id = queued_and_claimed(config, state)
+    times = iter([NOW])  # the start, then an hour later at every boundary
+    client = Script(*good())
+    result = execute(config, state, deps(client), inv_id, TOKEN, now=lambda: next(times, NOW + timedelta(hours=1)))
+    assert (result.status, result.outcome, result.reason) == ("done", "budget_exhausted", "deadline")
+    assert client.bodies == []
