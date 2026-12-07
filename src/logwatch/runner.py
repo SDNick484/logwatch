@@ -75,9 +75,9 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
     for f in findings:
         alert_id = None
         if f.severity == "high":
+            enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")  # the alert first
             alert_id = state.log_alert("finding", f.source, f"finding:{f.rule}:{f.subject}", "high",
                                        f"{f.rule}: {f.subject}", f.summary, now)
-            enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")
         trigger(config, state, finding_trigger(f, alert_id), now)
     state.add_remainder(remainder)
     return remainder

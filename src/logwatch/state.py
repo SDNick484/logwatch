@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -117,7 +118,7 @@ class Investigation:
     payload: dict
     requested: datetime
     status: str  # queued, running, done, failed, or skipped
-    note: dict | None = None  # rows the first investigator wrote; read by the digest until it renders verdicts
+    note: dict | None = None  # the first investigator's note, kept for rows written before verdicts
     input_tokens: int = 0
     output_tokens: int = 0
     reason: str = ""
@@ -234,7 +235,8 @@ class State:
         if cur.rowcount != 1:
             return False
         kind, source = alert_kind(key)
-        self._db.execute(
+        self._alert_log_write(
+            "record an alert in",
             "INSERT INTO alert_log (kind, source, key, severity, title, message, opened) VALUES (?,?,?,?,?,?,?)",
             (kind, source, key, severity, title, message, now.timestamp()),
         )
@@ -243,23 +245,37 @@ class State:
     def clear_alert(self, key: str, now: datetime) -> bool:
         cleared = self._db.execute("DELETE FROM alerts WHERE key=?", (key,)).rowcount == 1
         if cleared:
-            self._db.execute("UPDATE alert_log SET cleared=? WHERE key=? AND cleared IS NULL", (now.timestamp(), key))
+            self._alert_log_write("clear an alert in", "UPDATE alert_log SET cleared=? WHERE key=? AND cleared IS NULL",
+                                  (now.timestamp(), key))
         return cleared
 
     def log_alert(self, kind: str, source: str, key: str, severity: str, title: str, message: str,
-                  now: datetime) -> int:
-        """Record a point event (opened == cleared == now) and return its id."""
+                  now: datetime) -> int | None:
+        """Record a point event (opened == cleared == now) and return its id; None when it could not be written."""
         ts = now.timestamp()
-        cur = self._db.execute(
+        return self._alert_log_write(
+            "record an alert in",
             "INSERT INTO alert_log (kind, source, key, severity, title, message, opened, cleared) "
             "VALUES (?,?,?,?,?,?,?,?)", (kind, source, key, severity, title, message, ts, ts),
         )
-        return int(cur.lastrowid)
+
+    def _alert_log_write(self, what: str, sql: str, args: tuple) -> int | None:
+        """The alert log serves the investigator only: a failed write is one stderr line, never a lost Phase 1 alert."""
+        try:
+            cur = self._db.execute(sql, args)
+        except sqlite3.Error as e:
+            print(f"logwatch: could not {what} the alert log: {type(e).__name__}: {e}", file=sys.stderr)
+            return None
+        return int(cur.lastrowid) if cur.lastrowid else None
 
     def alert_id(self, key: str) -> int | None:
-        row = self._db.execute(
-            "SELECT id FROM alert_log WHERE key=? AND cleared IS NULL ORDER BY id DESC LIMIT 1", (key,)
-        ).fetchone()
+        try:
+            row = self._db.execute(
+                "SELECT id FROM alert_log WHERE key=? AND cleared IS NULL ORDER BY id DESC LIMIT 1", (key,)
+            ).fetchone()
+        except sqlite3.Error as e:
+            print(f"logwatch: could not read the alert log: {type(e).__name__}: {e}", file=sys.stderr)
+            return None
         return row[0] if row else None
 
     _ALERT_COLS = "id, kind, source, key, severity, title, message, opened, cleared"

@@ -249,8 +249,8 @@ def tier1_cycle(
         owner = next((s.name for s in config.sources if victim in (s.name, s.service, s.docker)), None)
         if owner:
             oom_msg = f"The kernel killed {victim} for running out of memory."
+            enqueue(state, f"OOM kill: {owner}", oom_msg, "high")  # the alert first; the log is best-effort
             oom_id = state.log_alert("oom_kill", owner, f"oom:{owner}", "high", f"OOM kill: {owner}", oom_msg, now)
-            enqueue(state, f"OOM kill: {owner}", oom_msg, "high")
             trigger(config, state, tier1_trigger(owner, "oom_kill", f"OOM kill: {owner}", oom_msg, oom_id), now)
         else:
             detail = "" if victim == "*" else f" Process: {victim[:60]}."
