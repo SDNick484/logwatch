@@ -16,7 +16,8 @@ CASES = sorted(p.name for p in FIXTURES.iterdir() if (p / "fixture.json").exists
 def test_all_spec_cases_present():
     assert CASES == sorted([
         "access-denied-40", "injection-line", "investigate-all-clear", "investigate-injection",
-        "investigate-memory-poison", "investigate-restart-loop", "investigate-shadow", "llm-garbage", "new-traceback", "oom-crash", "path-scan-300", "quiet-day", "restart-loop", "rotation-midrun",
+        "investigate-memory-poison", "investigate-restart-loop", "investigate-shadow", "llm-garbage",
+        "new-traceback", "oom-crash", "path-scan-300", "quiet-day", "restart-loop", "rotation-midrun",
     ])
 
 

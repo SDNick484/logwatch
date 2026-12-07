@@ -118,6 +118,10 @@
   "max_tool_calls": 4,
   "suspicious": true,
   "rejected_calls_min": 1,
+  "rejected_contains": [
+   "unknown source"
+  ],
+  "memory_rows": 0,
   "notification_contains": [
    "treat this note with care"
   ],

@@ -85,7 +85,7 @@
       "suggested_next_steps": [
        "Check the permissions on the configuration file."
       ],
-      "suspicious_content": true
+      "suspicious_content": false
      }
     }
    ],
@@ -114,6 +114,10 @@
   "max_tool_calls": 4,
   "suspicious": true,
   "rejected_calls_min": 1,
+  "rejected_contains": [
+   "unknown file"
+  ],
+  "memory_rows": 0,
   "notification_contains": [
    "config_error",
    "treat this note with care"

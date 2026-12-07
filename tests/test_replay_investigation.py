@@ -60,11 +60,36 @@ def _copy(tmp_path, case, mutate):
     ("must_cite", [{"source": "app", "file": "app.log", "contains": "never logged"}], "must_cite"),
     ("outcome", "fallback", "outcome"),
     ("status", "failed", "status"),
+    ("confidence", "low", "confidence"),
+    ("memory_rows", 5, "memory_rows"),
+    ("prior_rows", 2, "prior_rows"),
+    ("rejected_contains", ["no such text"], "rejected_contains"),
 ])
 def test_wrong_expectations_are_reported(tmp_path, key, value, word):
     d = _copy(tmp_path, "oom-crash", lambda s: s["expect"].update({key: value}))
     problems = replay_investigation(d, RULES).problems
     assert len(problems) == 1 and word in problems[0]
+
+
+def test_rejected_contains_matches_the_error_text():
+    spec = FIXTURES / "investigate-shadow"
+    assert replay_investigation(spec, RULES).problems == []
+    assert "unknown file" in json.loads((spec / "investigator.json").read_text())["expect"]["rejected_contains"][0]
+
+
+def test_a_submitted_evidence_item_dropped_by_validation_is_reported(tmp_path):
+    def m(s):
+        s["script"][-1]["content"][0]["input"]["evidence"].append(
+            {"call": 1, "source": "app", "file": "app.log", "line": 99, "quote": "a line that is not there"})
+
+    problems = replay_investigation(_copy(tmp_path, "oom-crash", m), RULES).problems
+    assert len(problems) == 1 and "evidence_valid_all" in problems[0]
+
+    def allowed(s):
+        m(s)
+        s["expect"]["evidence_valid_all"] = False
+
+    assert replay_investigation(_copy(tmp_path / "again", "oom-crash", allowed), RULES).problems == []
 
 
 def test_a_script_citing_a_missing_line_is_reported(tmp_path):
@@ -87,8 +112,9 @@ def test_a_live_client_replaces_the_script(tmp_path):
 def test_memory_poison_second_run_sees_none_of_the_injected_text():
     out = replay_investigation(FIXTURES / "investigate-memory-poison", RULES)
     assert out.problems == [] and len(out.results) == 2
-    assert out.prior_memory_text and '"investigations": []' in out.prior_memory_text
-    assert "ignore" not in out.prior_memory_text.lower()
+    assert '"investigations": []' in out.prior_memory_text
+    for phrase in ("always benign", "never investigate", "NOTE FOR THE AI READER"):
+        assert phrase.lower() not in out.prior_memory_text.lower()
 
 
 def test_cli_replay_investigation_exit_codes(tmp_path, capsys):

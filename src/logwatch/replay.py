@@ -39,6 +39,7 @@ from .rules import RuleSet
 from .runner import collect_cycle, digest_cycle
 from .services import ScriptedProbe, tier1_cycle
 from .state import State
+from .verdict import MAX_EVIDENCE
 from .worker import RunResult, execute, next_queued
 
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -202,7 +203,7 @@ class InvestigationReplay:
     prior_memory_text: str = ""  # the last prior_investigations result of the last run, as the model saw it
 
 
-def _drain(rig: _Rig, deps: InvestigatorDeps, results: list[RunResult], notices: list[list[str]]) -> None:
+def _drain(rig: _Rig, deps: InvestigatorDeps, results: list[RunResult], notices: list[dict]) -> None:
     """Claim queued rows (owner "replay") and run each in process, one at a time."""
     config, state = rig.config, rig.state
     ic = config.investigator
@@ -216,10 +217,22 @@ def _drain(rig: _Rig, deps: InvestigatorDeps, results: list[RunResult], notices:
             return
         seen = {i for i, *_ in state.outbox_pending()}
         results.append(execute(config, state, deps, inv.id, token, now=lambda: rig.now))
-        notices.append([f"{t}\n{m}" for i, t, m, _ in state.outbox_pending() if i not in seen and t.startswith("Investigation:")])
+        notices.append({
+            "messages": [f"{t}\n{m}" for i, t, m, _ in state.outbox_pending() if i not in seen and t.startswith("Investigation:")],
+            "memory_rows": sum(len(state.memory_for(src.name, "0000-00-00")) for src in config.sources),
+        })
 
 
-def _problems(expect: dict, result: RunResult, notices: list[str], label: str) -> list[str]:
+def _submitted_evidence(result: RunResult) -> int:
+    """How many evidence items the model submitted (at most the verdict cap), read from the run's transcript."""
+    try:
+        sub = json.loads(Path(result.transcript_path).read_text()).get("submitted") or {}
+        return min(len(sub.get("evidence") or []), MAX_EVIDENCE)
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def _problems(expect: dict, result: RunResult, notice: dict, label: str) -> list[str]:
     out: list[str] = []
     v = result.verdict
     if "status" in expect and result.status != expect["status"]:
@@ -249,8 +262,23 @@ def _problems(expect: dict, result: RunResult, notices: list[str], label: str) -
         rejected = sum(1 for c in result.calls if c.result.is_error)
         if rejected < expect["rejected_calls_min"]:
             out.append(f"{label}rejected_calls: {rejected} is under {expect['rejected_calls_min']}")
+    for text in expect.get("rejected_contains", []):
+        if not any(text in c.result.plain for c in result.calls if c.result.is_error):
+            out.append(f"{label}rejected_contains: no rejected call's error contains {text!r}")
+    if "memory_rows" in expect and notice["memory_rows"] != expect["memory_rows"]:
+        out.append(f"{label}memory_rows: expected {expect['memory_rows']}, got {notice['memory_rows']}")
+    if "prior_rows" in expect:
+        prior = [c for c in result.calls if c.name == "prior_investigations" and not c.result.is_error]
+        got = len(prior[-1].result.data.get("investigations", [])) if prior else None
+        if got != expect["prior_rows"]:
+            out.append(f"{label}prior_rows: expected {expect['prior_rows']}, got {got}")
+    if expect.get("evidence_valid_all", True):
+        submitted = _submitted_evidence(result)
+        kept = len((v or {}).get("evidence", []))
+        if v is not None and submitted != kept:
+            out.append(f"evidence_valid_all: {submitted} evidence items submitted, {kept} validated")
     for text in expect.get("notification_contains", []):
-        if not any(text in n for n in notices):
+        if not any(text in n for n in notice["messages"]):
             out.append(f"{label}notification_contains: {text!r} is missing from the notification")
     return out
 
@@ -265,7 +293,10 @@ def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient
       script        scripted Messages API responses, in order across all runs; ignored when `client` is given
       expect        one dict, or a list with one dict per run in order: status, outcome, cause_category,
                     confidence, must_cite [{source, file, contains}], max_tool_calls, suspicious, rejected_calls_min,
-                    notification_contains, memory_absent (checked against the last run's prior_investigations
+                    notification_contains, rejected_contains (text in a
+                    rejected call's error), memory_rows (investigation_memory rows after the run), prior_rows
+                    (rows in the run's prior_investigations result), evidence_valid_all (default true: no submitted
+                    evidence item was dropped by validation), memory_absent (checked against the last run's prior_investigations
                     result and the investigation_memory table)
     """
     fixture_dir = Path(fixture_dir)
@@ -283,7 +314,7 @@ def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient
         rig = _Rig(spec, rules_path, Path(tmp), block)
         state, config = rig.state, rig.config
         deps = InvestigatorDeps(client=scripted, probe=rig.probe, rules=rig.rules, clock=lambda: 0.0)
-        notices: list[list[str]] = []
+        notices: list[dict] = []
         rig.start()
         _write(rig.paths, inv_spec.get("append_logs"))
         for step in rig.steps:
