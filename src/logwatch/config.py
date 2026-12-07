@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,6 +43,19 @@ class LLMConfig:
 EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 
 
+TIER1_KINDS = ("service_down", "restart_loop", "container_down", "oom_kill")
+SEVERITIES = ("low", "medium", "high")
+
+
+@dataclass(frozen=True)
+class TriggerPolicy:
+    """What may start an investigation: which Tier 1 kinds, and the minimum severity otherwise."""
+
+    tier1: tuple[str, ...] = TIER1_KINDS
+    findings_min_severity: str = "high"
+    clusters_min_severity: str = "high"
+
+
 @dataclass(frozen=True)
 class InvestigatorConfig:
     """The optional Phase 2 investigator. Absent from the config means disabled."""
@@ -52,21 +65,37 @@ class InvestigatorConfig:
     model: str = "claude-sonnet-5-5"
     api_key_env: str = ""
     effort: str = "medium"  # sent as output_config.effort; empty sends nothing
-    cooldown_s: int = 86400
+    cooldown_s: int = 21600
+    coalesce_s: int = 600
     max_per_day: int = 5
-    max_turns: int = 6
-    max_seconds: int = 90
+    max_tool_calls: int = 12
+    max_turns: int = 8
+    max_seconds: int = 180
+    worker_grace_s: int = 15
+    max_parallel: int = 1  # only 1 is accepted
     max_input_tokens: int = 60000
     max_output_tokens: int = 8000
     daily_input_tokens: int = 300000
     daily_output_tokens: int = 40000
     max_tool_result_chars: int = 6000
     context_bytes: int = 1048576
+    daily_usd: float = 1.0
+    price_input_per_mtok: float = 2.0
+    price_output_per_mtok: float = 10.0
+    price_cache_write_per_mtok: float = 2.5
+    price_cache_read_per_mtok: float = 0.1
+    kill_file: str = ""  # load_config fills <state_dir>/investigator.stop when empty
+    triggers: TriggerPolicy = TriggerPolicy()
+    prompt_cache: bool = True
 
 
 _INVESTIGATOR_INTS = (
-    "cooldown_s", "max_per_day", "max_turns", "max_seconds", "max_input_tokens", "max_output_tokens",
+    "cooldown_s", "coalesce_s", "max_per_day", "max_tool_calls", "max_turns", "max_seconds", "worker_grace_s", "max_input_tokens", "max_output_tokens",
     "daily_input_tokens", "daily_output_tokens", "max_tool_result_chars", "context_bytes",
+)
+_INVESTIGATOR_FLOATS = (
+    "daily_usd", "price_input_per_mtok", "price_output_per_mtok",
+    "price_cache_write_per_mtok", "price_cache_read_per_mtok",
 )
 
 
@@ -120,6 +149,37 @@ def _pos_int(value: Any, what: str) -> int:
     return value
 
 
+def _non_neg_float(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ConfigError(f"{what} must be a non-negative number, got {value!r}")
+    return float(value)
+
+
+def _triggers(raw: Any) -> TriggerPolicy:
+    if not isinstance(raw, dict):
+        raise ConfigError("investigator: triggers must be a mapping")
+    unknown = sorted(set(raw) - {"tier1", "findings_min_severity", "clusters_min_severity"})
+    if unknown:
+        raise ConfigError(f"investigator: triggers: unknown key(s) {', '.join(unknown)}")
+    opts: dict[str, Any] = {}
+    if "tier1" in raw:
+        kinds = raw["tier1"]
+        if not isinstance(kinds, list):
+            raise ConfigError("investigator: triggers: tier1 must be a list")
+        for kind in kinds:
+            if kind not in TIER1_KINDS:
+                raise ConfigError(
+                    f"investigator: triggers: tier1 kind {kind!r} must be one of {', '.join(TIER1_KINDS)}")
+        opts["tier1"] = tuple(kinds)
+    for key in ("findings_min_severity", "clusters_min_severity"):
+        if key in raw:
+            if raw[key] not in SEVERITIES:
+                raise ConfigError(
+                    f"investigator: triggers: {key} {raw[key]!r} must be one of {', '.join(SEVERITIES)}")
+            opts[key] = raw[key]
+    return TriggerPolicy(**opts)
+
+
 def _source(raw: Any, seen: set[str]) -> Source:
     name = _name(_need(raw, "name", "source"), "name", "source")
     where = f"source '{name}'"
@@ -152,7 +212,8 @@ def _source(raw: Any, seen: set[str]) -> Source:
 def _investigator(raw: Any) -> InvestigatorConfig:
     if not isinstance(raw, dict):
         raise ConfigError("investigator must be a mapping")
-    known = {"enabled", "base_url", "model", "api_key_env", "effort", *_INVESTIGATOR_INTS}
+    known = {"enabled", "base_url", "model", "api_key_env", "effort", "max_parallel", "kill_file",
+             "triggers", "prompt_cache", *_INVESTIGATOR_INTS, *_INVESTIGATOR_FLOATS}
     unknown = sorted(set(raw) - known)
     if unknown:
         raise ConfigError(f"investigator: unknown key(s) {', '.join(unknown)}")
@@ -163,6 +224,22 @@ def _investigator(raw: Any) -> InvestigatorConfig:
     for key in _INVESTIGATOR_INTS:
         if key in raw:
             opts[key] = _pos_int(raw[key], f"investigator: {key}")
+    for key in _INVESTIGATOR_FLOATS:
+        if key in raw:
+            opts[key] = _non_neg_float(raw[key], f"investigator: {key}")
+    if "max_parallel" in raw and raw["max_parallel"] != 1:
+        raise ConfigError(f"investigator: max_parallel must be 1, got {raw['max_parallel']!r}")
+    if raw.get("kill_file") is not None:
+        kill = raw["kill_file"]
+        if not isinstance(kill, str) or not kill.startswith("/"):
+            raise ConfigError(f"investigator: kill_file {kill!r} must be an absolute path")
+        opts["kill_file"] = kill
+    if raw.get("triggers") is not None:
+        opts["triggers"] = _triggers(raw["triggers"])
+    if "prompt_cache" in raw:
+        if not isinstance(raw["prompt_cache"], bool):
+            raise ConfigError("investigator: prompt_cache must be true or false")
+        opts["prompt_cache"] = raw["prompt_cache"]
     if raw.get("model") is not None:
         opts["model"] = str(raw["model"])
     effort = raw.get("effort", "medium")
@@ -234,12 +311,16 @@ def load_config(path: Path) -> Config:
         if not isinstance(item, str) or not (item.startswith("/") or _NAME_RE.match(item)):
             raise ConfigError(f"not_watched: {item!r} must be a service name or an absolute log path")
     opts["not_watched"] = tuple(raw_ignored)
+    state_dir = str(_need(data, "state_dir", "config"))
     if data.get("investigator") is not None:
-        opts["investigator"] = _investigator(data["investigator"])
+        inv = _investigator(data["investigator"])
+        if not inv.kill_file:
+            inv = replace(inv, kill_file=f"{state_dir.rstrip('/')}/investigator.stop")
+        opts["investigator"] = inv
 
     return Config(
         sources=sources,
-        state_dir=str(_need(data, "state_dir", "config")),
+        state_dir=state_dir,
         report_dir=str(_need(data, "report_dir", "config")),
         rules_path=str(_need(data, "rules_path", "config")),
         llm=llm,

@@ -26,14 +26,29 @@ llm:
 #   model: claude-sonnet-5-5
 #   api_key_env: LOGWATCH_INVESTIGATOR_API_KEY   # name of the env var, never the key itself
 #   effort: medium                  # sent as output_config.effort; empty sends nothing
-#   cooldown_s: 86400               # one investigation per alert signature per this many seconds
+#   cooldown_s: 21600               # one investigation per alert signature per this many seconds
+#   coalesce_s: 600                 # alerts inside this window join one investigation
 #   max_per_day: 5                  # investigations started in any 24 hours
-#   max_turns: 6                    # model calls per investigation
-#   max_seconds: 90                 # wall-clock limit; Tier 1 checks wait this long at most
+#   max_tool_calls: 12              # tool calls per investigation
+#   max_turns: 8                    # model calls per investigation
+#   max_seconds: 180                # wall-clock limit per investigation
+#   worker_grace_s: 15              # extra time before a stuck worker is abandoned
+#   max_parallel: 1                 # only 1 is accepted
 #   max_input_tokens: 60000         # per investigation, summed over its calls
 #   max_output_tokens: 8000         # per investigation, thinking included
 #   daily_input_tokens: 300000      # rolling 24 hours
 #   daily_output_tokens: 40000      # rolling 24 hours
+#   daily_usd: 1.0                  # rolling 24 hours, estimated from the prices below
+#   price_input_per_mtok: 2.0       # USD per million tokens
+#   price_output_per_mtok: 10.0
+#   price_cache_write_per_mtok: 2.5
+#   price_cache_read_per_mtok: 0.1
+#   prompt_cache: true              # cache the stable prompt prefix
+#   # kill_file: /var/lib/logwatch/investigator.stop   # default <state_dir>/investigator.stop; if it exists, no run starts
+#   triggers:
+#     tier1: [service_down, restart_loop, container_down, oom_kill]
+#     findings_min_severity: high   # low | medium | high
+#     clusters_min_severity: high   # low | medium | high
 #   max_tool_result_chars: 6000     # per tool result, after redaction
 #   context_bytes: 1048576          # how far back cluster_context and log_tail read
 

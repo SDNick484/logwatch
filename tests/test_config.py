@@ -120,13 +120,20 @@ def test_investigator_absent_means_disabled():
 
 
 def test_example_investigator_block_matches_the_defaults(tmp_path):
+    import dataclasses
+
     from logwatch.config import InvestigatorConfig
 
     block = _example_investigator()
-    cfg = load_config(_write(tmp_path, lambda d: d.update(investigator=block))).investigator
-    assert cfg == InvestigatorConfig(enabled=True, base_url="https://api.anthropic.com", api_key_env="LOGWATCH_INVESTIGATOR_API_KEY")
+    full = load_config(_write(tmp_path, lambda d: d.update(investigator=block)))
+    cfg = full.investigator
+    assert cfg == InvestigatorConfig(
+        enabled=True, base_url="https://api.anthropic.com", api_key_env="LOGWATCH_INVESTIGATOR_API_KEY",
+        kill_file=f"{full.state_dir}/investigator.stop")
+    assert dataclasses.replace(cfg, kill_file="") == InvestigatorConfig(
+        enabled=True, base_url="https://api.anthropic.com", api_key_env="LOGWATCH_INVESTIGATOR_API_KEY")
     assert (cfg.model, cfg.effort, cfg.cooldown_s, cfg.max_per_day, cfg.max_turns, cfg.max_seconds) == (
-        "claude-sonnet-5-5", "medium", 86400, 5, 6, 90)
+        "claude-sonnet-5-5", "medium", 21600, 5, 8, 180)
     assert (cfg.max_input_tokens, cfg.max_output_tokens, cfg.daily_input_tokens, cfg.daily_output_tokens) == (60000, 8000, 300000, 40000)
     assert (cfg.max_tool_result_chars, cfg.context_bytes) == (6000, 1048576)
 
@@ -157,3 +164,89 @@ def test_investigator_empty_effort_sends_nothing(tmp_path):
         block = {"enabled": True, "base_url": "https://x/", "api_key_env": "K", "effort": effort}
         cfg = load_config(_write(tmp_path, lambda d: d.update(investigator=block))).investigator
         assert cfg.effort == "" and cfg.base_url == "https://x"
+
+
+def _inv(tmp_path, block):
+    return load_config(_write(tmp_path, lambda d: d.update(investigator=block)))
+
+
+def test_investigator_new_defaults(tmp_path):
+    from logwatch.config import TIER1_KINDS, TriggerPolicy
+
+    cfg = _inv(tmp_path, {"enabled": False}).investigator
+    assert (cfg.cooldown_s, cfg.coalesce_s, cfg.max_tool_calls, cfg.max_turns, cfg.max_seconds) == (21600, 600, 12, 8, 180)
+    assert (cfg.worker_grace_s, cfg.max_parallel, cfg.max_per_day, cfg.daily_usd) == (15, 1, 5, 1.0)
+    assert (cfg.price_input_per_mtok, cfg.price_output_per_mtok) == (2.0, 10.0)
+    assert (cfg.price_cache_write_per_mtok, cfg.price_cache_read_per_mtok) == (2.5, 0.1)
+    assert cfg.prompt_cache is True
+    assert cfg.triggers == TriggerPolicy()
+    assert cfg.triggers.tier1 == TIER1_KINDS
+    assert (cfg.triggers.findings_min_severity, cfg.triggers.clusters_min_severity) == ("high", "high")
+
+
+def test_kill_file_defaults_under_state_dir(tmp_path):
+    full = _inv(tmp_path, {"enabled": False})
+    assert full.investigator.kill_file == f"{full.state_dir}/investigator.stop"
+
+
+def test_kill_file_explicit_absolute_kept(tmp_path):
+    assert _inv(tmp_path, {"enabled": False, "kill_file": "/run/stop"}).investigator.kill_file == "/run/stop"
+
+
+def test_kill_file_must_be_absolute(tmp_path):
+    with pytest.raises(ConfigError, match="kill_file"):
+        _inv(tmp_path, {"enabled": False, "kill_file": "stop"})
+
+
+def test_max_parallel_only_one(tmp_path):
+    assert _inv(tmp_path, {"enabled": False, "max_parallel": 1}).investigator.max_parallel == 1
+    with pytest.raises(ConfigError, match="max_parallel"):
+        _inv(tmp_path, {"enabled": False, "max_parallel": 2})
+
+
+@pytest.mark.parametrize("key", ["daily_usd", "price_input_per_mtok", "price_output_per_mtok",
+                                 "price_cache_write_per_mtok", "price_cache_read_per_mtok"])
+@pytest.mark.parametrize("bad", [-1, "x", True])
+def test_daily_usd_and_prices_non_negative_numbers(tmp_path, key, bad):
+    with pytest.raises(ConfigError, match=key):
+        _inv(tmp_path, {"enabled": False, key: bad})
+
+
+def test_float_keys_accept_numbers(tmp_path):
+    cfg = _inv(tmp_path, {"enabled": False, "daily_usd": 0.5, "price_input_per_mtok": 2}).investigator
+    assert cfg.daily_usd == 0.5 and cfg.price_input_per_mtok == 2.0
+    assert isinstance(cfg.price_input_per_mtok, float)
+
+
+def test_triggers_unknown_tier1_kind(tmp_path):
+    with pytest.raises(ConfigError, match="reboot"):
+        _inv(tmp_path, {"enabled": False, "triggers": {"tier1": ["service_down", "reboot"]}})
+
+
+def test_triggers_subset_and_severity(tmp_path):
+    t = _inv(tmp_path, {"enabled": False, "triggers": {
+        "tier1": ["oom_kill"], "findings_min_severity": "low", "clusters_min_severity": "medium"}}).investigator.triggers
+    assert t.tier1 == ("oom_kill",) and (t.findings_min_severity, t.clusters_min_severity) == ("low", "medium")
+
+
+def test_triggers_bad_severity(tmp_path):
+    with pytest.raises(ConfigError, match="findings_min_severity"):
+        _inv(tmp_path, {"enabled": False, "triggers": {"findings_min_severity": "critical"}})
+
+
+def test_triggers_unknown_key_and_shape(tmp_path):
+    with pytest.raises(ConfigError, match="unknown"):
+        _inv(tmp_path, {"enabled": False, "triggers": {"bogus": 1}})
+    with pytest.raises(ConfigError, match="triggers"):
+        _inv(tmp_path, {"enabled": False, "triggers": ["tier1"]})
+
+
+def test_prompt_cache_must_be_bool(tmp_path):
+    assert _inv(tmp_path, {"enabled": False, "prompt_cache": False}).investigator.prompt_cache is False
+    with pytest.raises(ConfigError, match="prompt_cache"):
+        _inv(tmp_path, {"enabled": False, "prompt_cache": "yes"})
+
+
+def test_fallbacks_key_is_unknown(tmp_path):
+    with pytest.raises(ConfigError, match="unknown"):
+        _inv(tmp_path, {"enabled": False, "fallbacks": "default"})
