@@ -244,14 +244,16 @@ priced separately (`price_cache_write_per_mtok`, `price_cache_read_per_mtok`).
 ### Enable the investigator (root)
 
 1. Create a separate key in the Claude Console, in its own workspace with its own spend limit. Add it to
-   the env file the service already reads. The installer never overwrites an existing file, so add the line
+   the env file the service already reads. It stays mode 0600, owned by root (install step 4): OpenRC sources
+   it as root, and the `run_as_logwatch` helper sources it as root before `su`, so `logwatch` never needs
+   to read it. The installer never overwrites an existing file, so add the line
    yourself if it is missing:
 
    ```sh
    vim /etc/conf.d/logwatch
    # add or fill in:  export LOGWATCH_INVESTIGATOR_API_KEY="..."
-   chown root:logwatch /etc/conf.d/logwatch
-   chmod 0640 /etc/conf.d/logwatch
+   chown root:root /etc/conf.d/logwatch
+   chmod 0600 /etc/conf.d/logwatch
    ```
 
 2. Add the block to the config. Every key is shown with its default; only `enabled`, `base_url`, and
