@@ -12,6 +12,7 @@ cannot be registered or called without that wrapper.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -24,7 +25,8 @@ from .config import Config, Source
 from .enums import MEMORY_KINDS  # noqa: F401 - re-exported
 from .parse import parse_line
 from . import readlog
-from .readlog import ToolError, compile_grep, file_names, parse_range, read_numbered_tail, regex_deadline, select_lines
+from .readlog import (ToolError, Window, candidates, compile_grep, file_names, parse_range, pick, regex_deadline)
+from .readlog import windows as readlog_windows
 from .redact import AddressStandIns, redact, residual_secret_scan
 from .state import State
 
@@ -50,21 +52,6 @@ class ToolResult:
     is_error: bool
 
 
-def read_tail(path: str, max_bytes: int) -> list[str]:
-    """The complete lines in the last max_bytes of a file."""
-    with open(path, "rb") as f:
-        size = f.seek(0, os.SEEK_END)
-        start = max(0, size - max_bytes)
-        f.seek(start)
-        data = f.read(max_bytes)
-    lines = data.split(b"\n")
-    if start > 0:
-        lines = lines[1:]  # the first line is cut
-    if lines and lines[-1] == b"":
-        lines = lines[:-1]
-    return [ln.decode("utf-8", errors="replace").rstrip("\r") for ln in lines]
-
-
 class Outbound:
     """Everything sent to the model in one investigation goes through one instance of this.
 
@@ -76,6 +63,7 @@ class Outbound:
 
     def __init__(self, max_chars: int, flags: Callable[[str], bool] = lambda text: False):
         self._max = max_chars
+        self.limit = max_chars  # the cap on one result's JSON body, for tools that fit themselves under it
         self._standins = AddressStandIns()
         self._flags = flags
         self.flagged = False  # some text matched the instruction-like-text rule
@@ -115,7 +103,7 @@ class ToolContext:
     outbound: Outbound
     known_clusters: dict[str, tuple[str, str]] = field(default_factory=dict)  # id -> (source, template)
     context_bytes: int = 1048576
-    read: Callable[[str, int], list[str]] = read_tail
+    windows: Callable[..., Window] = readlog_windows  # injectable so tests can see every file read
     alert_id: int | None = None
 
 
@@ -265,7 +253,7 @@ def cluster_context(ctx: ToolContext, args: dict) -> Any:
     out = []
     for i, lf in enumerate(src.logs):
         try:
-            numbered = read_numbered_tail(lf.path, ctx.context_bytes)
+            numbered = ctx.windows(lf.path, ctx.context_bytes, False).main
         except OSError as e:
             out.append({"log": i, "file": os.path.basename(lf.path), "error": e.strerror or type(e).__name__})
             continue
@@ -288,7 +276,7 @@ def cluster_context(ctx: ToolContext, args: dict) -> Any:
     "read_log",
     "Lines of one declared log file of a source, with absolute line numbers: the file and its .1 rotation, "
     "the last 200 matches. file is a name from list_sources. since and until (ISO-8601 UTC, or null) select a "
-    "time range of at most 24 hours within the last 7 days. grep is a literal substring (or null); with "
+    "time range of at most 24 hours within the last 7 days (log timestamps without a zone are read as UTC). If the result is too large the oldest lines are omitted and omitted_older says how many. grep is a literal substring (or null); with "
     "regex true it is a pattern of at most 64 characters with no backreferences, lookarounds, or nested repeats.",
     {
         "source": {"type": "string", "description": "A source name from list_sources"},
@@ -307,18 +295,43 @@ def read_log(ctx: ToolContext, args: dict) -> Any:
         raise ToolError("unknown file; use a file name from list_sources")
     lo, hi = parse_range(args["since"], args["until"], ctx.now)
     grep = args["grep"]
+    is_regex = bool(args["regex"]) if grep is not None else False
     match = None if grep is None else compile_grep(grep, args["regex"])
     try:
-        if match is not None and args["regex"]:
-            with regex_deadline(readlog.REGEX_SECONDS):
-                rows = select_lines(src, lf, name, ctx.context_bytes, lo, hi, match)
-        else:
-            rows = select_lines(src, lf, name, ctx.context_bytes, lo, hi, match)
+        window = ctx.windows(lf.path, ctx.context_bytes)  # file I/O stays outside the regex deadline
     except OSError as e:
         raise ToolError(f"cannot read the log: {e.strerror or type(e).__name__}") from None
+    rows = candidates(src, lf, name, window, lo, hi)
+    with regex_deadline(readlog.REGEX_SECONDS) if is_regex else contextlib.nullcontext():
+        rows = pick(rows, match)
     for r in rows:
         r["text"] = _cut(r["text"])
-    return {"source": src.name, "file": name, "lines": rows}
+    kept = _fit(ctx, rows)
+    out: dict[str, Any] = {"source": src.name, "file": name, "omitted_older": len(rows) - len(kept), "lines": kept}
+    if window.rotated_unreadable:
+        out["rotated_unreadable"] = True
+    return out
+
+
+_OVERHEAD = 400  # wrapper, source, file, and the other keys of a read_log result
+
+
+def _fit(ctx: ToolContext, rows: list[dict]) -> list[dict]:
+    """The newest rows that fit under the result cap after Outbound, so a long read never loses the end.
+
+    Sizes are measured the way Outbound writes them (cleaned, JSON, angle brackets escaped) with a 10% margin
+    and room for a stand-in numbered with more digits.
+    """
+    meter = Outbound(10**9)
+    budget = int(ctx.outbound.limit * 0.9) - _OVERHEAD
+    used, kept = 0, 0
+    for row in reversed(rows):
+        body = json.dumps({k: meter.clean(v) if isinstance(v, str) else v for k, v in row.items()}, ensure_ascii=True)
+        used += len(body.replace("<", "\\u003c").replace(">", "\\u003e")) + 2
+        if used > budget:
+            break
+        kept += 1
+    return rows[len(rows) - kept:]
 
 
 @REGISTRY.register(

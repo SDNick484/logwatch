@@ -28,10 +28,11 @@ def test_rejects_paths_and_unknown_names(tmp_path, name):
     ctx, reads = make(tmp_path)
     r = call(ctx, file=name)
     assert r.is_error and r.data == {"error": "unknown file; use a file name from list_sources"}
+    assert reads == []
 
 
 def test_absolute_line_numbers_past_window(tmp_path):
-    ctx, _ = make(tmp_path)
+    ctx, reads = make(tmp_path)
     path = tmp_path / "app.log"
     with open(path, "w") as f:
         for i in range(1, 200_001):
@@ -44,6 +45,7 @@ def test_absolute_line_numbers_past_window(tmp_path):
     ctx.context_bytes = 1_000_000
     data = inner(call(ctx, grep="line 0199999").text)
     assert data["lines"] == [{"line": 199_999, "text": "line 0199999 " + "x" * 38}]
+    assert len(reads) == 1
 
 
 def test_window_starting_on_a_line_boundary_keeps_that_line(tmp_path):
@@ -63,6 +65,53 @@ def test_reads_rotated_dot_one_first(tmp_path):
         (None, 1, "new 1"), (None, 2, "new 2")]
     # the byte cap covers both files, from the end
     assert read_window(str(tmp_path / "app.log"), 18) == [(3, "old 3"), (1, "new 1"), (2, "new 2")]
+
+
+def test_grep_matches_redacted_text_not_secrets(tmp_path):
+    ctx, _ = make(tmp_path, ["login ok password=hunter2 user=alex", "other line"])
+    assert inner(call(ctx, grep="hunter2").text)["lines"] == []
+    assert inner(call(ctx, grep="hunter", regex=True).text)["lines"] == []
+    assert [r["line"] for r in inner(call(ctx, grep="login ok").text)["lines"]] == [1]
+
+
+def test_rotated_symlink_is_not_followed(tmp_path):
+    ctx, _ = make(tmp_path, ["main line"])
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOPSECRET-VALUE\n")
+    (tmp_path / "app.log.1").symlink_to(secret)
+    r = call(ctx)
+    data = inner(r.text)
+    assert "TOPSECRET" not in r.text and data["rotated_unreadable"] is True
+    assert [x["text"] for x in data["lines"]] == ["main line"]
+
+
+def test_rotated_fifo_returns_promptly(tmp_path):
+    import os
+    ctx, _ = make(tmp_path, ["main line"])
+    os.mkfifo(tmp_path / "app.log.1")
+    t0 = time.monotonic()
+    data = inner(call(ctx).text)
+    assert time.monotonic() - t0 < 1.0 and data["rotated_unreadable"] is True
+    assert [x["text"] for x in data["lines"]] == ["main line"]
+
+
+def test_main_fifo_is_a_tool_error_promptly(tmp_path):
+    import os
+    ctx, _ = make(tmp_path)
+    (tmp_path / "app.log").unlink()
+    os.mkfifo(tmp_path / "app.log")
+    t0 = time.monotonic()
+    r = call(ctx)
+    assert time.monotonic() - t0 < 1.0 and r.is_error and r.data["error"].startswith("cannot read the log:")
+
+
+def test_main_symlink_declared_path_is_followed(tmp_path):
+    ctx, _ = make(tmp_path, ["real content"])
+    real = tmp_path / "real.log"
+    (tmp_path / "app.log").rename(real)
+    (tmp_path / "app.log").symlink_to(real)
+    assert [x["text"] for x in inner(call(ctx).text)["lines"]] == ["real content"]
+    assert "rotated_unreadable" not in inner(call(ctx).text)
 
 
 def test_range_clamps_and_naive_is_utc():
@@ -142,10 +191,10 @@ def test_regex_acceptances_and_non_string_grep(tmp_path):
 
 def test_regex_timeout_interrupts(tmp_path, monkeypatch):
     monkeypatch.setattr(readlog, "REGEX_SECONDS", 0.2)
-    ctx, _ = make(tmp_path, ["a" * 4000])
-    compile_grep("a*a*a*a*b", True)  # passes the safety check
+    ctx, _ = make(tmp_path, ["a " * 2000])  # grep sees redacted text, and long unbroken runs are redacted away
+    compile_grep(".*.*.*.*b", True)  # passes the safety check
     t0 = time.monotonic()
-    r = call(ctx, grep="a*a*a*a*b", regex=True)
+    r = call(ctx, grep=".*.*.*.*b", regex=True)
     assert r.is_error and r.data == {"error": "grep timed out"}
     assert time.monotonic() - t0 < 1.0
 
@@ -157,6 +206,22 @@ def test_deadline_restores_handler_and_timer():
         pass
     assert signal.getsignal(signal.SIGALRM) is before
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_deadline_restores_a_prior_timer():
+    import signal
+    seen = []
+    old = signal.signal(signal.SIGALRM, lambda *a: seen.append(1))
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 30)
+        with regex_deadline(5):
+            assert signal.getitimer(signal.ITIMER_REAL)[0] <= 5
+        left = signal.getitimer(signal.ITIMER_REAL)[0]
+        assert 20 < left <= 30
+        assert signal.getsignal(signal.SIGALRM) is not None and seen == []
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def test_deadline_is_a_noop_off_the_main_thread():

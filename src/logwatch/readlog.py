@@ -1,14 +1,17 @@
-"""Log-reading helpers for the investigator's tools: file names and time ranges."""
+"""Log-reading helpers for the investigator's tools: declared file names, time ranges, numbered windows
+across a rotation, and bounded grep (literal, or a checked regex under a signal deadline)."""
 from __future__ import annotations
 
+import errno
 import os
 import re
 import signal
+import stat
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:  # Python 3.11+ keeps the parser private; older versions expose sre_parse
     from re import _parser as sre_parse
@@ -17,6 +20,7 @@ except ImportError:  # pragma: no cover
 
 from .config import LogFile, Source
 from .parse import parse_line
+from .redact import redact, residual_secret_scan
 
 MAX_REGEX = 64
 REGEX_SECONDS = 1.0
@@ -86,6 +90,13 @@ def parse_range(since: Any, until: Any, now: datetime) -> tuple[datetime | None,
 
 # -- reading a window of a file, with absolute line numbers ----------------------------
 
+class Window(NamedTuple):
+    """What read_window found: the `.1` rotation's lines, the file's lines, and whether `.1` exists but was refused."""
+    rotated: list[tuple[int, str]]
+    main: list[tuple[int, str]]
+    rotated_unreadable: bool = False
+
+
 def _count_newlines(f, end: int) -> int:
     """Newlines in the first `end` bytes of an open file, in chunks so memory stays bounded."""
     f.seek(0)
@@ -99,10 +110,27 @@ def _count_newlines(f, end: int) -> int:
     return n
 
 
-def _read_numbered(path: str, max_bytes: int) -> list[tuple[int, str]]:
-    """The complete lines in the last max_bytes of a file, each with its absolute 1-based line number."""
-    with open(path, "rb") as f:
-        size = f.seek(0, os.SEEK_END)
+def _open_regular(path: str, nofollow: bool):
+    """Open a regular file read-only without blocking. A FIFO, device, or directory is refused; so is a
+    symlink when nofollow is set (the derived `.1` path is not a declared path, so it must not be one)."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | (os.O_NOFOLLOW if nofollow else 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _read_numbered(path: str, max_bytes: int, nofollow: bool) -> tuple[list[tuple[int, str]], int]:
+    """The complete lines in the last max_bytes of a file with their absolute 1-based line numbers, and the size."""
+    with _open_regular(path, nofollow) as f:
+        size = os.fstat(f.fileno()).st_size
         start = max(0, size - max_bytes)
         before = 0
         cut = False
@@ -118,30 +146,32 @@ def _read_numbered(path: str, max_bytes: int) -> list[tuple[int, str]]:
         lines, first = lines[1:], first + 1
     if lines and lines[-1] == b"":
         lines = lines[:-1]
-    return [(first + i, ln.decode("utf-8", errors="replace").rstrip("\r")) for i, ln in enumerate(lines)]
+    return [(first + i, ln.decode("utf-8", errors="replace").rstrip("\r")) for i, ln in enumerate(lines)], size
 
 
-def read_numbered_tail(path: str, max_bytes: int) -> list[tuple[int, str]]:
-    return _read_numbered(path, max_bytes)
+def windows(path: str, max_bytes: int, rotated: bool = True) -> Window:
+    """The window of `path`, and of `path + ".1"` when it exists and is a regular file (not a symlink).
 
-
-def _windows(path: str, max_bytes: int) -> list[tuple[bool, list[tuple[int, str]]]]:
-    """[(is_rotated, lines)], the `.1` rotation first when it exists; max_bytes covers both, from the end."""
-    main = _read_numbered(path, max_bytes)  # an unreadable main file raises OSError
-    out: list[tuple[bool, list[tuple[int, str]]]] = [(False, main)]
-    try:
-        used = os.stat(path).st_size
-        room = max_bytes - used
-        if room > 0:
-            out.insert(0, (True, _read_numbered(path + ".1", room)))
-    except OSError:
-        pass
-    return out
+    max_bytes covers both files, from the end. An unreadable main file raises OSError.
+    """
+    main, size = _read_numbered(path, max_bytes, False)
+    rot: list[tuple[int, str]] = []
+    unreadable = False
+    room = max_bytes - size
+    if rotated and room > 0:
+        try:
+            rot, _ = _read_numbered(path + ".1", room, True)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            unreadable = True
+    return Window(rot, main, unreadable)
 
 
 def read_window(path: str, max_bytes: int) -> list[tuple[int, str]]:
     """(absolute line number, text) for the `.1` rotation (when present) and then the file."""
-    return [row for _, lines in _windows(path, max_bytes) for row in lines]
+    w = windows(path, max_bytes)
+    return w.rotated + w.main
 
 
 # -- grep ------------------------------------------------------------------------------
@@ -248,14 +278,11 @@ def line_time(source: str, lf: LogFile, line: str) -> datetime | None:
     return None
 
 
-def select_lines(
-    src: Source, lf: LogFile, name: str, max_bytes: int,
-    lo: datetime | None, hi: datetime | None, match: Callable[[str], bool] | None,
-) -> list[dict]:
-    """The last MAX_LINES lines of the window that fall in the range and match, as {line, text[, file]}."""
+def candidates(src: Source, lf: LogFile, name: str, w: Window, lo: datetime | None, hi: datetime | None) -> list[dict]:
+    """Every line of the window in the range, as {line, text[, file]}; text is redacted (grep must not see secrets)."""
     out: list[dict] = []
     last: datetime | None = None
-    for rotated, lines in _windows(lf.path, max_bytes):
+    for rotated, lines in ((True, w.rotated), (False, w.main)):
         for n, text in lines:
             if lo is not None or hi is not None:
                 ts = line_time(src.name, lf, text)
@@ -263,11 +290,18 @@ def select_lines(
                     last = ts
                 if last is None or (lo is not None and last < lo) or (hi is not None and last > hi):
                     continue
-            if match is not None and not match(text):
-                continue
-            row: dict = {"line": n, "text": text}
+            row: dict = {"line": n, "text": residual_secret_scan(redact(text))}
             if rotated:
                 row["file"] = name + ".1"
+            out.append(row)
+    return out
+
+
+def pick(rows: list[dict], match: Callable[[str], bool] | None) -> list[dict]:
+    """The last MAX_LINES rows whose text matches."""
+    out: list[dict] = []
+    for row in rows:
+        if match is None or match(row["text"]):
             out.append(row)
             if len(out) > MAX_LINES * 2:
                 del out[:MAX_LINES]

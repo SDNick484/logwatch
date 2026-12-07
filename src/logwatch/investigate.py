@@ -37,7 +37,8 @@ from .notify import MAX_MESSAGE_CHARS, enqueue
 from .report import NOTE_WARNING, SUSPICIOUS_RULE, _code, _plain
 from .rules import RuleSet
 from .state import Investigation, State
-from .tools import CLUSTER_ID, REGISTRY, Outbound, ToolContext, open_alert_keys, read_tail
+from .readlog import Window, windows as readlog_windows
+from .tools import CLUSTER_ID, REGISTRY, Outbound, ToolContext, open_alert_keys
 
 if TYPE_CHECKING:
     from .services import ServiceProbe
@@ -75,7 +76,7 @@ class InvestigatorDeps:
     probe: "ServiceProbe"
     rules: RuleSet | None
     clock: Callable[[], float] = time.monotonic
-    read: Callable[[str, int], list[str]] = read_tail
+    windows: Callable[..., Window] = readlog_windows
 
 
 @dataclass
@@ -219,7 +220,7 @@ def run_investigation(
         known = {}
         if inv.kind == "cluster":
             known[inv.payload["cluster_id"]] = (inv.source, inv.payload["template"])
-        ctx = ToolContext(config, state, deps.probe, now, outbound, known, ic.context_bytes, deps.read)
+        ctx = ToolContext(config, state, deps.probe, now, outbound, known, ic.context_bytes, deps.windows)
         calls: list[dict] = []
         seen: list[tuple[str, str]] = []
 

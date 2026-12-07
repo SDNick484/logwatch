@@ -8,8 +8,9 @@ from logwatch.config import Config, InvestigatorConfig, LLMConfig, LogFile, Noti
 from logwatch.events import Finding
 from logwatch.rules import RuleSet
 from logwatch.services import ScriptedProbe
+from logwatch.readlog import windows
 from logwatch.state import State
-from logwatch.tools import REGISTRY, SUBMIT_NOTE, Outbound, Registry, ToolContext, read_tail
+from logwatch.tools import REGISTRY, SUBMIT_NOTE, Outbound, Registry, ToolContext
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES = RuleSet.load(ROOT / "rules" / "default.yaml")
@@ -49,12 +50,12 @@ def make(tmp_path, lines=("hello",)):
     state = State(tmp_path / "state" / "s.db")
     reads = []
 
-    def read(path, n):
+    def read(path, n, rotated=True):
         reads.append(path)
-        return read_tail(path, n)
+        return windows(path, n, rotated)
 
     ctx = ToolContext(config, state, SpyProbe(), NOW, Outbound(6000, lambda t: RULES.text_matches("instruction-like-text", t)),
-                      read=read)
+                      windows=read)
     return ctx, reads
 
 
@@ -161,6 +162,7 @@ def test_read_log_caps_lines_and_redacts(tmp_path):
     text = _r.text
     data = inner(text)
     assert not _r.is_error and len(data["lines"]) == 200 and data["file"] == "app.log"
+    assert len(reads) == 1 and data["omitted_older"] == 0
     assert data["lines"][-1]["line"] == 301
     assert "<email>" in data["lines"][-1]["text"] and "<ip-1>" in data["lines"][-1]["text"]
     assert all(s not in text for s in SECRETS.values())
@@ -218,11 +220,29 @@ def test_service_status_restart_history_and_findings(tmp_path):
 
 
 def test_result_is_truncated(tmp_path):
-    ctx, _ = make(tmp_path, ["x" * 400] * 200)
+    ctx, _ = make(tmp_path)
     ctx.outbound = Outbound(1000)
-    _r = REGISTRY.call(ctx, "read_log", RL)
-    text = _r.text
+    reg = Registry()
+    reg.register("big", "d", {})(lambda c, a: {"x": "y" * 5000})
+    text = reg.call(ctx, "big", {}).text
     assert len(text) < 1100 and text.endswith("[truncated]\n</log_data>")
+
+
+def test_read_log_keeps_the_newest_lines_when_the_result_is_capped(tmp_path):
+    lines = [f"2026-01-01 10:{i // 60:02d}:{i % 60:02d} worker {i} " + "z" * 80 for i in range(300)] + ["FATAL crash"]
+    ctx, _ = make(tmp_path, lines)  # the default Outbound cap is 6000
+    r = REGISTRY.call(ctx, "read_log", RL)
+    data = inner(r.text)
+    assert not r.is_error and "[truncated]" not in r.text
+    assert data["lines"][-1] == {"line": 301, "text": "FATAL crash"}
+    assert data["omitted_older"] > 0 and data["omitted_older"] + len(data["lines"]) == 200
+    assert [x["line"] for x in data["lines"]] == list(range(301 - len(data["lines"]) + 1, 302))
+
+
+def test_read_log_fit_counts_escaping_and_stand_ins(tmp_path):
+    ctx, _ = make(tmp_path, ["<<<<<<<<<<<<<<<<<<<< 192.0.2.%d >>>>>>>>>>>>>>>>>>>>" % (i % 200) for i in range(300)])
+    r = REGISTRY.call(ctx, "read_log", RL)
+    assert "[truncated]" not in r.text and inner(r.text)["omitted_older"] > 0
 
 
 def test_instruction_like_text_is_flagged(tmp_path):

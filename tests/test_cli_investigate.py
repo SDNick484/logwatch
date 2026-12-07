@@ -110,7 +110,7 @@ def run(monkeypatch, capsys):
     return go
 
 
-def call_log(n=5):
+def call_log():
     return use("t1", "read_log", {"source": "app", "file": "app.log", "since": None, "until": None, "grep": None, "regex": None})
 
 
