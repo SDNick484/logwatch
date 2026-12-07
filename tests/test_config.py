@@ -250,3 +250,16 @@ def test_prompt_cache_must_be_bool(tmp_path):
 def test_fallbacks_key_is_unknown(tmp_path):
     with pytest.raises(ConfigError, match="unknown"):
         _inv(tmp_path, {"enabled": False, "fallbacks": "default"})
+
+
+@pytest.mark.parametrize("key", ["daily_usd", "price_output_per_mtok"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_floats_rejected(tmp_path, key, bad):
+    with pytest.raises(ConfigError, match=key):
+        _inv(tmp_path, {"enabled": False, key: bad})
+
+
+@pytest.mark.parametrize("bad", [True, 1.0])
+def test_max_parallel_rejects_bool_and_float(tmp_path, bad):
+    with pytest.raises(ConfigError, match="max_parallel"):
+        _inv(tmp_path, {"enabled": False, "max_parallel": bad})

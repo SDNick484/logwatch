@@ -1,6 +1,7 @@
 """Load and validate the YAML config into frozen dataclasses."""
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -150,8 +151,8 @@ def _pos_int(value: Any, what: str) -> int:
 
 
 def _non_neg_float(value: Any, what: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-        raise ConfigError(f"{what} must be a non-negative number, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ConfigError(f"{what} must be a non-negative finite number, got {value!r}")
     return float(value)
 
 
@@ -227,8 +228,9 @@ def _investigator(raw: Any) -> InvestigatorConfig:
     for key in _INVESTIGATOR_FLOATS:
         if key in raw:
             opts[key] = _non_neg_float(raw[key], f"investigator: {key}")
-    if "max_parallel" in raw and raw["max_parallel"] != 1:
-        raise ConfigError(f"investigator: max_parallel must be 1, got {raw['max_parallel']!r}")
+    mp = raw.get("max_parallel", 1)
+    if isinstance(mp, bool) or not isinstance(mp, int) or mp != 1:
+        raise ConfigError(f"investigator: max_parallel must be 1, got {mp!r}")
     if raw.get("kill_file") is not None:
         kill = raw["kill_file"]
         if not isinstance(kill, str) or not kill.startswith("/"):
