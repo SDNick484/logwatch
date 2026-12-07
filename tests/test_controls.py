@@ -95,3 +95,13 @@ def test_usage_cost_column_migrated_into_old_database(tmp_path):
     s.add_usage(NOW, "investigate", "m", {}, "a", cost_usd=0.5)
     assert s.spend_usd("investigate", NOW - timedelta(hours=1)) == pytest.approx(0.5)
     assert s._db.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_kill_switch_fails_closed_on_filesystem_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    def boom(self, *a, **k):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(Path, "exists", boom)
+    assert kill_switch_set(_config(tmp_path)) is True

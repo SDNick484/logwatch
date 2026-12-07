@@ -115,6 +115,12 @@ class HistoryRow:
     suspicious: bool | None
 
 
+def token_count(usage: dict, key: str) -> int:
+    """One token counter from a usage dict; anything but a non-negative int counts as 0."""
+    v = usage.get(key) if isinstance(usage, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
 _SCHEMA_VERSION = 2  # PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd
 _INV_COLS = (
     "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
@@ -590,8 +596,7 @@ class State:
         self, now: datetime, purpose: str, model: str, usage: dict, audit: str, *, cost_usd: float = 0.0,
     ) -> None:
         def n(key: str) -> int:
-            v = usage.get(key) if isinstance(usage, dict) else None
-            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+            return token_count(usage, key)
 
         self._db.execute(
             "INSERT INTO usage (ts, purpose, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, audit, cost_usd) "

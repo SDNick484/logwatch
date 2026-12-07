@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import Config, InvestigatorConfig
-from .state import State
+from .state import State, token_count
 
 PURPOSE = "investigate"
 
@@ -18,14 +18,18 @@ def kill_switch_set(config: Config) -> bool:
     ic = config.investigator
     if ic is None or not ic.enabled:
         return True
-    return bool(ic.kill_file) and Path(ic.kill_file).exists()
+    if not ic.kill_file:
+        return False
+    try:
+        return Path(ic.kill_file).exists()
+    except OSError:
+        return True  # fail closed: a control that cannot be read counts as set
 
 
 def call_cost_usd(ic: InvestigatorConfig, usage: dict) -> float:
     """Estimated dollars for one model call, from the prices in config."""
     def n(key: str) -> int:
-        v = usage.get(key) if isinstance(usage, dict) else None
-        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+        return token_count(usage, key)
 
     return (
         n("input_tokens") * ic.price_input_per_mtok
