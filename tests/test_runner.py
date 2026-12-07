@@ -321,3 +321,11 @@ def test_runtime_with_investigator_key(tmp_path):
 def test_runtime_investigator_absent(tmp_path):
     config = replace(_inv_config(tmp_path), investigator=None)
     assert build_runtime(config, env={"LOGWATCH_HA_TOKEN": "t"}).investigator is None
+
+
+def test_high_finding_gets_alert_row(tmp_path):
+    config, state = setup(tmp_path, "app")
+    collect_cycle(config, state, RULES, NOW, cf_fetch=lambda since: denied(40))
+    rows = state.recent_alerts(NOW - timedelta(hours=1))
+    assert [(r.kind, r.key, r.source) for r in rows] == [
+        ("finding", "finding:access-denied:dinner.example.com", "cloudflare-access")]

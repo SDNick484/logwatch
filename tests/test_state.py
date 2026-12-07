@@ -181,3 +181,54 @@ def test_usage_rows_sums_and_pruning(tmp_path):
     assert s.usage_summary(NOW - timedelta(hours=1)) == {"classify": (1, 100, 10), "investigate": (1, 155, 10)}
     s.prune_usage(NOW - timedelta(days=90))
     assert s.usage_totals("investigate", NOW - timedelta(days=365)) == (155, 10)
+
+
+def test_open_alert_logs_once_and_clear_closes(tmp_path):
+    s = _state(tmp_path)
+    assert s.alert_id("svc:a:down") is None
+    s.open_alert("svc:a:down", "high", "t", "m", NOW)
+    s.open_alert("svc:a:down", "high", "t", "m", NOW)
+    first = s.alert_id("svc:a:down")
+    assert first is not None
+    assert len(s.recent_alerts(NOW - timedelta(hours=1))) == 1
+    later = NOW + timedelta(minutes=5)
+    s.clear_alert("svc:a:down", later)
+    rec = s.get_alert(first)
+    assert rec.cleared == later and rec.kind == "service_down" and rec.source == "a"
+    assert s.alert_id("svc:a:down") is None
+    s.open_alert("svc:a:down", "high", "t", "m", later)
+    second = s.alert_id("svc:a:down")
+    assert second is not None and second != first
+    assert len(s.recent_alerts(NOW - timedelta(hours=1))) == 2
+
+
+def test_alert_kind_mapping():
+    from logwatch.state import alert_kind
+    assert alert_kind("svc:n:down") == ("service_down", "n")
+    assert alert_kind("svc:n:loop") == ("restart_loop", "n")
+    assert alert_kind("ctr:n:down") == ("container_down", "n")
+    assert alert_kind("svc:n:unknown") == ("service_unknown", "n")
+    assert alert_kind("src:n:quiet") == ("log_quiet", "n")
+    assert alert_kind("src:/var/log/a.log:unreadable") == ("log_unreadable", "")
+    assert alert_kind("whatever") == ("other", "")
+
+
+def test_log_alert_point_event(tmp_path):
+    s = _state(tmp_path)
+    i = s.log_alert("oom_kill", "app", "oom:app", "high", "OOM kill: app", "msg", NOW)
+    rec = s.get_alert(i)
+    assert rec.opened == rec.cleared == NOW
+    assert (rec.kind, rec.source, rec.key, rec.severity, rec.title, rec.message) == (
+        "oom_kill", "app", "oom:app", "high", "OOM kill: app", "msg")
+    assert s.get_alert(9999) is None
+    assert s.alert_id("oom:app") is None
+
+
+def test_recent_alerts_window_and_prune(tmp_path):
+    s = _state(tmp_path)
+    old = s.log_alert("finding", "x", "k1", "high", "t", "m", NOW - timedelta(days=40))
+    new = s.log_alert("finding", "x", "k2", "high", "t", "m", NOW)
+    assert [r.id for r in s.recent_alerts(NOW - timedelta(days=1))] == [new]
+    assert [r.id for r in s.recent_alerts(NOW - timedelta(days=50))] == [old, new]
+    s.prune_alert_log(NOW - timedelta(days=30))
+    assert s.get_alert(old) is None and s.get_alert(new) is not None

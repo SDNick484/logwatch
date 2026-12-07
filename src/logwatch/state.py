@@ -32,7 +32,43 @@ CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, purp
     model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
     cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, audit TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS usage_idx ON usage (purpose, ts);
+CREATE TABLE IF NOT EXISTS alert_log (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+    source TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL,
+    message TEXT NOT NULL, opened REAL NOT NULL, cleared REAL);
+CREATE INDEX IF NOT EXISTS alert_log_key ON alert_log (key, cleared);
+CREATE INDEX IF NOT EXISTS alert_log_opened ON alert_log (opened);
 """
+
+
+@dataclass(frozen=True)
+class AlertRecord:
+    id: int
+    kind: str
+    source: str
+    key: str
+    severity: str
+    title: str
+    message: str
+    opened: datetime
+    cleared: datetime | None
+
+
+_ALERT_SUFFIX = {
+    ("svc", "down"): "service_down", ("svc", "loop"): "restart_loop", ("ctr", "down"): "container_down",
+    ("svc", "unknown"): "service_unknown", ("src", "quiet"): "log_quiet",
+}
+
+
+def alert_kind(key: str) -> tuple[str, str]:
+    """Map an alert key to (kind, source name)."""
+    parts = key.split(":")
+    if len(parts) >= 3:
+        head, tail, name = parts[0], parts[-1], ":".join(parts[1:-1])
+        if (head, tail) == ("src", "unreadable"):
+            return "log_unreadable", ""
+        if (head, tail) in _ALERT_SUFFIX:
+            return _ALERT_SUFFIX[(head, tail)], name
+    return "other", ""
 
 
 @dataclass(frozen=True)
@@ -120,10 +156,56 @@ class State:
             "INSERT OR IGNORE INTO alerts (key, severity, title, message, opened) VALUES (?,?,?,?,?)",
             (key, severity, title, message, now.timestamp()),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        kind, source = alert_kind(key)
+        self._db.execute(
+            "INSERT INTO alert_log (kind, source, key, severity, title, message, opened) VALUES (?,?,?,?,?,?,?)",
+            (kind, source, key, severity, title, message, now.timestamp()),
+        )
+        return True
 
     def clear_alert(self, key: str, now: datetime) -> bool:
-        return self._db.execute("DELETE FROM alerts WHERE key=?", (key,)).rowcount == 1
+        cleared = self._db.execute("DELETE FROM alerts WHERE key=?", (key,)).rowcount == 1
+        if cleared:
+            self._db.execute("UPDATE alert_log SET cleared=? WHERE key=? AND cleared IS NULL", (now.timestamp(), key))
+        return cleared
+
+    def log_alert(self, kind: str, source: str, key: str, severity: str, title: str, message: str,
+                  now: datetime) -> int:
+        """Record a point event (opened == cleared == now) and return its id."""
+        ts = now.timestamp()
+        cur = self._db.execute(
+            "INSERT INTO alert_log (kind, source, key, severity, title, message, opened, cleared) "
+            "VALUES (?,?,?,?,?,?,?,?)", (kind, source, key, severity, title, message, ts, ts),
+        )
+        return int(cur.lastrowid)
+
+    def alert_id(self, key: str) -> int | None:
+        row = self._db.execute(
+            "SELECT id FROM alert_log WHERE key=? AND cleared IS NULL ORDER BY id DESC LIMIT 1", (key,)
+        ).fetchone()
+        return row[0] if row else None
+
+    _ALERT_COLS = "id, kind, source, key, severity, title, message, opened, cleared"
+
+    @staticmethod
+    def _alert_record(row: tuple) -> AlertRecord:
+        cleared = datetime.fromtimestamp(row[8], timezone.utc) if row[8] is not None else None
+        return AlertRecord(*row[:7], datetime.fromtimestamp(row[7], timezone.utc), cleared)
+
+    def get_alert(self, id: int) -> AlertRecord | None:
+        row = self._db.execute(f"SELECT {self._ALERT_COLS} FROM alert_log WHERE id=?", (id,)).fetchone()
+        return self._alert_record(row) if row else None
+
+    def recent_alerts(self, since: datetime) -> list[AlertRecord]:
+        rows = self._db.execute(
+            f"SELECT {self._ALERT_COLS} FROM alert_log WHERE opened>=? ORDER BY opened, id", (since.timestamp(),)
+        )
+        return [self._alert_record(r) for r in rows]
+
+    def prune_alert_log(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM alert_log WHERE opened<?", (before.timestamp(),))
 
     def open_alerts(self) -> list[tuple[str, str]]:
         return list(self._db.execute("SELECT key, severity FROM alerts ORDER BY key"))

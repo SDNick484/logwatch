@@ -70,6 +70,8 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
     state.add_findings(findings, now)
     for f in findings:
         if f.severity == "high":
+            state.log_alert("finding", f.source, f"finding:{f.rule}:{f.subject}", "high",
+                            f"{f.rule}: {f.subject}", f.summary, now)
             enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")
             request_finding(config, state, f, now)
     state.add_remainder(remainder)
@@ -140,6 +142,7 @@ def _prune(config: Config, state: State, now: datetime) -> None:
     state.prune_investigations(now - max(timedelta(days=30), timedelta(seconds=cooldown)))
     state.prune_cluster_history((now.date() - timedelta(days=30)).isoformat())
     state.prune_usage(now - timedelta(days=90))
+    state.prune_alert_log(now - timedelta(days=30))
 
 
 def digest_cycle(

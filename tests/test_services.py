@@ -281,3 +281,14 @@ def test_low_and_medium_alerts_request_nothing(tmp_path):
 def test_disabled_block_requests_nothing(tmp_path):
     state, _ = run(tmp_path, replace(cfg(APP), investigator=InvestigatorConfig(enabled=False)), [svc("crashed")])
     assert requested(state) == []
+
+
+def test_oom_kill_gets_alert_row(tmp_path):
+    state, _ = run(tmp_path, cfg(APP), [{"oom": ["app-svc"]}, {}])
+    rows = state.recent_alerts(T0 - timedelta(hours=1))
+    assert [(r.kind, r.source, r.severity) for r in rows] == [("oom_kill", "app", "high")]
+
+
+def test_oom_unknown_victim_no_alert_row(tmp_path):
+    state, _ = run(tmp_path, cfg(APP), [{"oom": ["*"]}, {}])
+    assert state.recent_alerts(T0 - timedelta(hours=1)) == []
