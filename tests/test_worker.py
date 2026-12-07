@@ -487,3 +487,37 @@ def test_supervisor_deadline_kill_leaves_a_terminated_transcript(tmp_path):
     assert t["terminated"] is True and t["loop_reason"] == "terminated"
     assert [c["name"] for c in t["calls"]] == ["read_log"] and len(t["exchanges"]) == 1
     assert KEY not in Path(row.transcript_path).read_text()
+
+
+def test_sigterm_at_disarm_still_writes_the_transcript(tmp_path, monkeypatch):
+    import logwatch.worker as worker
+    from logwatch.worker import Terminated
+
+    def term():
+        raise Terminated()  # the signal lands right after the loop returned
+
+    monkeypatch.setattr(worker, "_disarm", term)
+    config, state = setup(tmp_path)
+    inv_id = queued_and_claimed(config, state)
+    try:
+        execute(config, state, deps(Script(*good())), inv_id, TOKEN, now=lambda: NOW)
+    except Terminated:
+        pass
+    (text,) = transcripts(tmp_path)
+    assert json.loads(text)["terminated"] is True
+    assert state.get_investigation(inv_id).status == "running"
+
+
+def test_transcript_write_is_atomic(tmp_path):
+    from logwatch.worker import _write_private
+
+    path = tmp_path / "audit" / "inv-1.json"
+    _write_private(path, "old")
+    try:
+        _write_private(path, "new \ud800")  # fails while writing
+    except UnicodeEncodeError:
+        pass
+    assert path.read_text() == "old" and [p.name for p in path.parent.iterdir()] == ["inv-1.json"]
+    _write_private(path, "new")
+    assert path.read_text() == "new" and stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert [p.name for p in path.parent.iterdir()] == ["inv-1.json"]

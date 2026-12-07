@@ -105,17 +105,30 @@ def outcome_of(reason: str) -> str:
 
 
 def _write_private(path: Path, text: str) -> None:
-    """Write a file readable by the owner and group only, whatever the umask."""
+    """Write a file readable by the owner and group only, whatever the umask.
+
+    Atomic: written to a temporary file in the same directory, then renamed over the target, so a worker
+    killed mid-write never leaves a truncated transcript at the path a row records.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, TRANSCRIPT_MODE)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, TRANSCRIPT_MODE)
     try:
-        os.fchmod(fd, TRANSCRIPT_MODE)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = -1
-            f.write(text)
-    finally:
-        if fd != -1:
-            os.close(fd)
+        try:
+            os.fchmod(fd, TRANSCRIPT_MODE)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                f.write(text)
+        finally:
+            if fd != -1:
+                os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _fenced() -> RunResult:
@@ -278,13 +291,13 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
     try:
         first = first_message(config, inv, outbound, question)
         loop = _loop(deps, ic, inv.id, first, run_tool, on_usage, should_stop, partial)
+        _disarm()  # inside the try: a SIGTERM landing before this line still writes the transcript
     except Terminated:
         # Stopped from outside. The row is not ours to settle: whoever sent SIGTERM fails it with its reason.
         partial.reason = "terminated"
         record(now(), terminated=True, superseded=False, status="", reason="terminated", outcome="", loop=partial,
                verdict=None, report="", cost=sum(u["cost_usd"] for u in usage_log))
         raise
-    _disarm()
 
     verdict = validate_verdict(loop.note, records, outbound.flagged) if loop.reason == "note" else None
     outcome = outcome_of(loop.reason) if loop.reason != "note" or verdict is not None else "fallback"

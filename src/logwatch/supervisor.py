@@ -298,6 +298,8 @@ class Supervisor:
             return None  # the worker finished it first, or it was stopped on purpose (timeout, kill switch)
         if row.kind == "retry" or row.retry_of is not None or row.owner == "cli":
             return None
+        if self.state.has_retry(inv_id):
+            return None  # another supervisor (the service or `once investigate`) already requeued it
         payload = {k: v for k, v in row.payload.items() if k not in ("alert_kind", "severity")}
         alert_kind = str(row.payload.get("alert_kind") or row.kind)
         severity = row.payload.get("severity")

@@ -604,3 +604,14 @@ def test_once_investigate_claims_as_owner_service(tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor_mod, "Supervisor", make)
     assert supervisor_mod.run_queue(h.config, CONFIG_PATH, h.state, ENV, pause_s=0) == [inv]
     assert owners == ["service"] and h.row(inv).owner == "service"
+
+
+def test_requeue_is_idempotent(tmp_path):
+    # `once investigate` and the service can both see the same dying worker: one retry row, not two.
+    h = Harness(tmp_path)
+    inv, _ = _claimed(h, "service", 777)
+    h.state.fail(inv, "interrupted", h.clock())
+    first = h.supervisor()._requeue(inv, h.clock())
+    assert first is not None
+    assert h.supervisor()._requeue(inv, h.clock()) is None
+    assert [r.id for r in _retries(h, inv)] == [first]

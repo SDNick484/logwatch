@@ -567,6 +567,10 @@ class State:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def has_retry(self, id: int) -> bool:
+        """Whether a retry row already points at this one (requeueing is once, whoever sees the death)."""
+        return self._db.execute("SELECT 1 FROM investigations WHERE retry_of=? LIMIT 1", (id,)).fetchone() is not None
+
     def get_investigation(self, id: int) -> Investigation | None:
         row = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE id=?", (id,)).fetchone()
         return _investigation(row) if row else None
