@@ -27,6 +27,7 @@ from logwatch.runner import Runtime, Service, make_supervisor
 from logwatch.services import ScriptedProbe
 from logwatch.state import State
 from logwatch.supervisor import Supervisor, is_our_worker, popen_spawn, read_cmdline
+from logwatch.worker import TERMINATED_EXIT
 from test_investigate import ROOT, ev, read_log, resp, verdict
 
 pytestmark = pytest.mark.slow
@@ -172,7 +173,8 @@ def test_hung_model_tier1_on_schedule(tmp_path):
             assert len(api.requests) >= 1  # the worker was in its model call when it was stopped
             assert longest < 0.5
             assert_cadence(probe.calls, 7)
-            assert [p.poll() for p in spawn.procs] == [-signal.SIGTERM]
+            assert [p.poll() for p in spawn.procs] == [TERMINATED_EXIT]  # it caught SIGTERM and wrote its transcript
+            assert json.loads(Path(row.transcript_path).read_text())["terminated"] is True
         finally:
             assert spawn.cleanup() == []
             state.close()
