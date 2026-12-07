@@ -44,23 +44,34 @@ def worst_case_run_usd(ic: InvestigatorConfig) -> float:
     return (ic.max_input_tokens * ic.price_cache_write_per_mtok + ic.max_output_tokens * ic.price_output_per_mtok) / 1_000_000
 
 
-def budget_reason(config: Config, state: State, now: datetime) -> str | None:
-    """Why no investigation may start now (a rolling 24 hour cap), or None."""
+def spend_reason(config: Config, state: State, now: datetime) -> str | None:
+    """Why spending is capped now (input tokens, output tokens, or daily_usd over a rolling 24 hours), or None."""
     ic = config.investigator
     if ic is None:
         return None
     day_ago = now - timedelta(hours=24)
     tin, tout = state.usage_totals(PURPOSE, day_ago)
-    started = state.started_since(day_ago)
     if tin >= ic.daily_input_tokens:
         return f"the daily input token cap is reached ({tin} of {ic.daily_input_tokens} tokens in the last 24 hours)"
     if tout >= ic.daily_output_tokens:
         return f"the daily output token cap is reached ({tout} of {ic.daily_output_tokens} tokens in the last 24 hours)"
-    if started >= ic.max_per_day:
-        return f"max_per_day is reached ({started} of {ic.max_per_day} investigations started in the last 24 hours)"
     spent = state.spend_usd(PURPOSE, day_ago)
     worst = worst_case_run_usd(ic)
     if spent + worst > ic.daily_usd + 1e-9:
         return (f"daily_usd would be exceeded (${spent:.2f} spent in the last 24 hours plus ${worst:.2f} "
                 f"worst case for one run is over ${ic.daily_usd:.2f})")
+    return None
+
+
+def budget_reason(config: Config, state: State, now: datetime) -> str | None:
+    """Why no investigation may start now: a spend cap, or max_per_day. None when one may."""
+    over = spend_reason(config, state, now)
+    if over is not None:
+        return over
+    ic = config.investigator
+    if ic is None:
+        return None
+    started = state.started_since(now - timedelta(hours=24))
+    if started >= ic.max_per_day:
+        return f"max_per_day is reached ({started} of {ic.max_per_day} investigations started in the last 24 hours)"
     return None

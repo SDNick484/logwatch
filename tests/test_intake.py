@@ -170,3 +170,28 @@ def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):
     loop = trigger(config, state, t1(kind="restart_loop"), NOW + timedelta(minutes=2))
     assert (loop.status, loop.reason) == ("skipped", f"coalesced:{down.id}")
     assert rows(state) == [("queued", ""), ("skipped", f"coalesced:{down.id}")]
+
+
+def test_max_per_day_and_spent_dollars_is_a_budget_skip_with_one_notice(tmp_path):
+    config, state = setup(tmp_path, max_per_day=1)
+    first = trigger(config, state, t1("s0"), NOW)
+    state.start_investigation(first.id, NOW)
+    state.add_usage(NOW, "investigate", "m", {}, "a", cost_usd=5.0)
+    out = [trigger(config, state, t1(f"s{i}"), NOW + timedelta(minutes=i)) for i in (1, 2)]
+    assert [(r.status, r.reason) for r in out] == [("skipped", "budget")] * 2
+    assert [t for _, t, _, _ in state.outbox_pending()] == ["Investigator budget reached"]
+    assert state.get_kv(BUDGET_KV)
+
+
+def test_daily_usd_alone_is_a_budget_skip_with_one_notice(tmp_path):
+    config, state = setup(tmp_path)
+    state.add_usage(NOW, "investigate", "m", {}, "a", cost_usd=0.99)
+    out = [trigger(config, state, t1(f"s{i}"), NOW) for i in range(3)]
+    assert [(r.status, r.reason) for r in out] == [("skipped", "budget")] * 3
+    assert [t for _, t, _, _ in state.outbox_pending()] == ["Investigator budget reached"]
+
+
+def test_unknown_kind_writes_no_row(tmp_path):
+    config, state = setup(tmp_path)
+    odd = replace(t1(), kind="bogus")
+    assert trigger(config, state, odd, NOW).id is None and rows(state) == []

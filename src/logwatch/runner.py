@@ -70,11 +70,12 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
     findings, remainder = rules.apply(events)
     state.add_findings(findings, now)
     for f in findings:
+        alert_id = None
         if f.severity == "high":
             alert_id = state.log_alert("finding", f.source, f"finding:{f.rule}:{f.subject}", "high",
-                            f"{f.rule}: {f.subject}", f.summary, now)
+                                       f"{f.rule}: {f.subject}", f.summary, now)
             enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")
-            trigger(config, state, finding_trigger(f, alert_id), now)
+        trigger(config, state, finding_trigger(f, alert_id), now)
     state.add_remainder(remainder)
     return remainder
 
@@ -131,7 +132,7 @@ def _investigate_clusters(
     by_id = {c.cluster_id: c for c in classifications}
     for c in clusters:
         k = by_id.get(c.id)
-        if k is None or k.severity != "high" or k.category == "benign":
+        if k is None or k.category == "benign":
             continue
         flagged = deps.rules is not None and any(deps.rules.text_matches(SUSPICIOUS_RULE, t) for t in (c.template, *c.samples))
         trigger(config, state, cluster_trigger(c, k.severity, suspicious=k.suspicious_content or flagged), now)

@@ -105,3 +105,15 @@ def test_kill_switch_fails_closed_on_filesystem_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "exists", boom)
     assert kill_switch_set(_config(tmp_path)) is True
+
+
+def test_spend_reason_ignores_max_per_day(tmp_path):
+    from logwatch.controls import spend_reason
+
+    c = _config(tmp_path, max_per_day=1)
+    s = State(tmp_path / "s.db")
+    s.add_investigation("a", "tier1", "app", "t", {}, NOW, status="running")
+    s.start_investigation(1, NOW)
+    assert spend_reason(c, s, NOW) is None and "max_per_day" in budget_reason(c, s, NOW)
+    s.add_usage(NOW, "investigate", "m", {}, "a", cost_usd=5.0)
+    assert "daily_usd" in spend_reason(c, s, NOW) and "daily_usd" in budget_reason(c, s, NOW)

@@ -329,3 +329,26 @@ def test_high_finding_gets_alert_row(tmp_path):
     rows = state.recent_alerts(NOW - timedelta(hours=1))
     assert [(r.kind, r.key, r.source) for r in rows] == [
         ("finding", "finding:access-denied:dinner.example.com", "cloudflare-access")]
+
+
+def _medium_finding_rows(tmp_path, **inv):
+    from dataclasses import replace
+
+    from logwatch.config import InvestigatorConfig, TriggerPolicy
+
+    config, state = setup(tmp_path, "app")
+    policy = TriggerPolicy(**inv) if inv else TriggerPolicy()
+    config = replace(config, investigator=InvestigatorConfig(enabled=True, base_url="http://x", api_key_env="K", triggers=policy))
+    write(tmp_path, "app", "/.env", 404, 25)
+    collect_cycle(config, state, RULES, NOW)
+    assert [f.severity for f in state.findings_since(NOW)] == ["medium"]
+    return [(r.kind, r.status, r.alert_id) for r in state.queued()], titles(state)
+
+
+def test_medium_finding_is_queued_when_the_policy_floor_is_medium(tmp_path):
+    queued, notes = _medium_finding_rows(tmp_path, findings_min_severity="medium")
+    assert queued == [("finding", "queued", None)] and notes == []  # medium findings still do not notify
+
+
+def test_medium_finding_writes_no_row_under_the_default_policy(tmp_path):
+    assert _medium_finding_rows(tmp_path) == ([], [])

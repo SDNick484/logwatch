@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 from .cluster import Cluster
 from .config import Config
-from .controls import budget_reason, kill_switch_set
+from .controls import kill_switch_set, spend_reason
 from .events import Finding
 from .notify import enqueue
 from .state import State
@@ -68,9 +68,11 @@ def _in_policy(config: Config, t: Trigger) -> bool:
     policy = config.investigator.triggers  # type: ignore[union-attr]
     if t.kind == "tier1":
         return t.alert_kind in policy.tier1
+    if t.kind in ("manual", "retry"):
+        return True  # not subject to the policy
     floor = {"finding": policy.findings_min_severity, "cluster": policy.clusters_min_severity}.get(t.kind)
     if floor is None:
-        return True  # manual and retry are not subject to the policy
+        return False  # an unknown kind writes no row
     return SEVERITY_RANK.get(t.severity, -1) >= SEVERITY_RANK.get(floor, 99)
 
 
@@ -100,8 +102,8 @@ def _decide(config: Config, state: State, t: Trigger, now: datetime) -> TriggerR
     if t.suspicious:
         return record("skipped", "suspicious")
 
-    over = budget_reason(config, state, now)
-    if over is not None and not over.startswith("max_per_day"):
+    over = spend_reason(config, state, now)
+    if over is not None:
         if not state.get_kv(BUDGET_KV):
             enqueue(state, "Investigator budget reached", over, "low")
             state.set_kv(BUDGET_KV, "1")
