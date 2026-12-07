@@ -5,6 +5,7 @@ import argparse
 import os
 import json
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -145,11 +146,11 @@ def _once(cycle: str, path: str) -> int:
     return 0
 
 
-def _refuse_root(inner: list[str]) -> int:
+def _refuse_root(inner: list[str], what: str = "investigate") -> int:
     # Before anything is opened: root would create the database's -wal and -shm files as root
     # (the service then cannot open them) and would read logs with more rights than the service has.
     print(
-        "logwatch: refusing to run investigate as root. Run it as the logwatch user with the service's "
+        f"logwatch: refusing to run {what} as root. Run it as the logwatch user with the service's "
         "environment (the run_as_logwatch helper in deploy/install.md):\n"
         f"  ( set -a; . /etc/conf.d/logwatch; set +a; su logwatch -s /bin/sh -c {shlex.quote(shlex.join(inner))} )",
         file=sys.stderr,
@@ -162,19 +163,26 @@ def _spawn_child(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
 
 
 def _stop_child(proc: subprocess.Popen, grace_s: float) -> None:
-    """SIGTERM, wait the grace period, SIGKILL."""
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    end = time.monotonic() + grace_s
-    while proc.poll() is None and time.monotonic() < end:
-        time.sleep(POLL_S)
-    if proc.poll() is None:
-        proc.kill()
-        for _ in range(100):
-            if proc.poll() is not None:
-                break
-            time.sleep(POLL_S)
+    """SIGTERM, wait the grace period, SIGKILL. A second Ctrl-C while stopping is ignored."""
+    try:
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:  # not the main thread
+        previous = None
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            end = time.monotonic() + grace_s
+            while proc.poll() is None and time.monotonic() < end:
+                time.sleep(POLL_S)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            for _ in range(100):
+                if proc.poll() is not None:
+                    break
+                time.sleep(POLL_S)
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
 
 
 def _run_child(config: Config, config_path: str, state: State, inv: Investigation, token: str, question: str | None) -> None:
@@ -189,14 +197,22 @@ def _run_child(config: Config, config_path: str, state: State, inv: Investigatio
     grace = float(ic.worker_grace_s)
     row = state.get_investigation(inv.id)
     deadline = row.deadline if row is not None and row.deadline is not None else datetime.now(timezone.utc) + timedelta(seconds=ic.max_seconds)
-    stop_at = deadline + timedelta(seconds=grace)
+    # One wall-clock reading, then a monotonic stop point: a clock step cannot shorten or stretch the wait.
+    stop_at = time.monotonic() + max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds()) + grace
     try:
         proc = _spawn_child(worker_argv(config_path, inv.id, token), scrubbed_env(os.environ, ic.api_key_env))
     except OSError as e:
         state.fail(inv.id, f"error:{type(e).__name__}", datetime.now(timezone.utc))
         return
     try:
-        state.set_pid(inv.id, token, proc.pid)
+        try:
+            state.set_pid(inv.id, token, proc.pid)
+        except sqlite3.Error as e:
+            try:
+                state.fail(inv.id, f"error:{type(e).__name__}", datetime.now(timezone.utc))
+            except sqlite3.Error:
+                pass
+            raise
         try:
             if proc.stdin is not None:
                 if question:
@@ -205,7 +221,7 @@ def _run_child(config: Config, config_path: str, state: State, inv: Investigatio
         except OSError:
             pass  # the worker already exited; its row says why
         while proc.poll() is None:
-            if datetime.now(timezone.utc) >= stop_at:
+            if time.monotonic() >= stop_at:
                 _stop_child(proc, grace)
                 state.fail(inv.id, "timeout", datetime.now(timezone.utc))
                 return
@@ -328,38 +344,51 @@ def _investigations(args: argparse.Namespace) -> int:
         tail = [args.config] + (["--status", args.status] if getattr(args, "status", None) else []) \
             + (["--days", str(args.days)] if getattr(args, "days", None) is not None and args.action == "list" else []) \
             + ([str(args.id)] if args.action == "show" else [])
-        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "investigations", args.action, *tail])
-    config, state = _open_state(args)
+        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "investigations", args.action, *tail], f"investigations {args.action}")
+    state = None
     try:
-        if args.action == "list":
-            if args.days < 0:
-                print("logwatch: --days must not be negative", file=sys.stderr)
-                return 2
-            rows = state.list_investigations(datetime.now(timezone.utc) - timedelta(days=args.days), args.status)
-            for r in rows:
-                v = r.verdict or {}
-                print("  ".join([
-                    f"#{r.id}", r.requested.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%MZ"), _tty(r.kind, 12),
-                    _tty(r.source, 40), _tty(r.status, 10), _tty(r.reason or r.outcome or "-", 60),
-                    _tty(v.get("cause_category") or "-", 24), _tty(v.get("confidence") or "-", 8),
-                ]))
-            if not rows:
-                print("no investigations")
-            return 0
-        row = state.get_investigation(args.id)
-        if row is None:
-            print(f"logwatch: unknown investigation {args.id}", file=sys.stderr)
-            return 2
-        print(_show(row))
-        return 0
+        _, state = _open_state(args)
+        return _investigations_body(args, state)
+    except sqlite3.Error:
+        print("logwatch: state database error", file=sys.stderr)
+        return 1
     finally:
-        state.close()
+        if state is not None:
+            state.close()
+
+
+def _investigations_body(args: argparse.Namespace, state: State) -> int:
+    if args.action == "list":
+        try:
+            since = datetime.now(timezone.utc) - timedelta(days=args.days)
+            if args.days < 0:
+                raise OverflowError
+        except OverflowError:
+            print("logwatch: --days is out of range", file=sys.stderr)
+            return 2
+        rows = state.list_investigations(since, args.status)
+        for r in rows:
+            v = r.verdict or {}
+            print("  ".join([
+                f"#{r.id}", r.requested.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%MZ"), _tty(r.kind, 12),
+                _tty(r.source or "-", 40), _tty(r.status, 10), _tty(r.reason or r.outcome or "-", 60),
+                _tty(v.get("cause_category") or "-", 24), _tty(v.get("confidence") or "-", 8),
+            ]))
+        if not rows:
+            print("no investigations")
+        return 0
+    row = state.get_investigation(args.id)
+    if row is None:
+        print(f"logwatch: unknown investigation {args.id}", file=sys.stderr)
+        return 2
+    print(_show(row))
+    return 0
 
 
 def _show(r: Investigation) -> str:
     out = [
         f"Investigation #{r.id}: {_tty(r.title, 120)}",
-        f"Kind: {_tty(r.kind, 12)}. Source: {_tty(r.source, 60)}. Signature: {_tty(r.signature, 120)}",
+        f"Kind: {_tty(r.kind, 12)}. Source: {_tty(r.source or '-', 60)}. Signature: {_tty(r.signature, 120)}",
         f"Requested: {r.requested.astimezone(timezone.utc).isoformat(timespec='seconds')}. Owner: {_tty(r.owner or '-', 20)}."
         + (f" Alert: #{r.alert_id}." if r.alert_id is not None else "") + (f" Retry of: #{r.retry_of}." if r.retry_of is not None else ""),
         f"Status: {_tty(r.status, 10)}" + (f", reason: {_tty(r.reason, 60)}" if r.reason else "")

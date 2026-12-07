@@ -199,7 +199,7 @@ def alert_request(state: State, alert_id: int) -> tuple[str, str, str, dict]:
     a = state.get_alert(alert_id)
     if a is None:
         raise ManualError(f"unknown alert {alert_id}")
-    payload = {"kind": a.kind, "source": a.source, "key": a.key, "title": a.title, "message": a.message}
+    payload = {"alert": {"kind": a.kind, "source": a.source, "key": a.key, "title": a.title, "message": a.message}}
     return f"manual:alert:{a.id}", a.source, a.title, payload
 
 
