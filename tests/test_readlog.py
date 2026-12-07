@@ -74,6 +74,15 @@ def test_grep_matches_redacted_text_not_secrets(tmp_path):
     assert [r["line"] for r in inner(call(ctx, grep="login ok").text)["lines"]] == [1]
 
 
+def test_grep_cannot_probe_addresses_the_model_sees_as_stand_ins(tmp_path):
+    ctx, _ = make(tmp_path, ["conn from 203.0.113.77 refused", "ok"])
+    for g, rx in [("203.0.113.77", False), ("113.77", False), (r"203\.0\.113\.7.", True), ("203.0.113.77", True)]:
+        assert inner(call(ctx, grep=g, regex=rx).text)["lines"] == []
+    rows = inner(call(ctx, grep="<ip-1>").text)["lines"]
+    assert rows == [{"line": 1, "text": "conn from <ip-1> refused"}]
+    assert inner(call(ctx, grep=r"<ip-\d>", regex=True).text)["lines"] == rows
+
+
 def test_rotated_symlink_is_not_followed(tmp_path):
     ctx, _ = make(tmp_path, ["main line"])
     secret = tmp_path / "secret.txt"

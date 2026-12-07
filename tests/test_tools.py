@@ -179,16 +179,16 @@ def test_read_log_reads_only_the_last_context_bytes(tmp_path):
 def test_same_address_same_stand_in_across_results(tmp_path):
     ctx, _ = make(tmp_path, ["from 192.0.2.1", "from 192.0.2.2", "from 192.0.2.1"])
     a = [r["text"] for r in inner(REGISTRY.call(ctx, "read_log", RL).text)["lines"]]
-    b = [r["text"] for r in inner(REGISTRY.call(ctx, "read_log", {**RL, "grep": "192.0.2.1"}).text)["lines"]]
+    b = [r["text"] for r in inner(REGISTRY.call(ctx, "read_log", {**RL, "grep": "<ip-1>"}).text)["lines"]]
     assert a == ["from <ip-1>", "from <ip-2>", "from <ip-1>"] and b == ["from <ip-1>", "from <ip-1>"]
 
 
 def test_cluster_context_finds_lines_by_template(tmp_path):
     lines = [f"noise {i}" for i in range(20)] + ["KeyError: 'a' in handler"] + [f"after {i}" for i in range(8)]
-    ctx, _ = make(tmp_path, lines)
+    ctx, reads = make(tmp_path, lines)
     ctx.known_clusters["c0000000a"] = ("app", "KeyError: <*> in handler")
     data = inner(REGISTRY.call(ctx, "cluster_context", {"cluster_id": "c0000000a"}).text)
-    assert len(data["matches"]) == 1
+    assert len(reads) == 1 and len(data["matches"]) == 1
     m = data["matches"][0]
     assert m["text"] == "KeyError: <*> in handler".replace("<*>", "'a'") and m["line"] == 21
     assert m["before"] == [f"noise {i}" for i in range(15, 20)] and m["after"] == [f"after {i}" for i in range(5)]

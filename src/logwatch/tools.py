@@ -301,7 +301,7 @@ def read_log(ctx: ToolContext, args: dict) -> Any:
         window = ctx.windows(lf.path, ctx.context_bytes)  # file I/O stays outside the regex deadline
     except OSError as e:
         raise ToolError(f"cannot read the log: {e.strerror or type(e).__name__}") from None
-    rows = candidates(src, lf, name, window, lo, hi)
+    rows = candidates(src, lf, name, window, lo, hi, ctx.outbound.clean)
     with regex_deadline(readlog.REGEX_SECONDS) if is_regex else contextlib.nullcontext():
         rows = pick(rows, match)
     for r in rows:

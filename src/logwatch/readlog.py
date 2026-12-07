@@ -20,7 +20,6 @@ except ImportError:  # pragma: no cover
 
 from .config import LogFile, Source
 from .parse import parse_line
-from .redact import redact, residual_secret_scan
 
 MAX_REGEX = 64
 REGEX_SECONDS = 1.0
@@ -278,8 +277,15 @@ def line_time(source: str, lf: LogFile, line: str) -> datetime | None:
     return None
 
 
-def candidates(src: Source, lf: LogFile, name: str, w: Window, lo: datetime | None, hi: datetime | None) -> list[dict]:
-    """Every line of the window in the range, as {line, text[, file]}; text is redacted (grep must not see secrets)."""
+def candidates(
+    src: Source, lf: LogFile, name: str, w: Window, lo: datetime | None, hi: datetime | None,
+    clean: Callable[[str], str],
+) -> list[dict]:
+    """Every line of the window in the range, as {line, text[, file]}.
+
+    text is what the model will see (`clean` is the investigation's own Outbound.clean: redaction and address
+    stand-ins), so grep cannot match anything the model cannot read.
+    """
     out: list[dict] = []
     last: datetime | None = None
     for rotated, lines in ((True, w.rotated), (False, w.main)):
@@ -290,7 +296,7 @@ def candidates(src: Source, lf: LogFile, name: str, w: Window, lo: datetime | No
                     last = ts
                 if last is None or (lo is not None and last < lo) or (hi is not None and last > hi):
                     continue
-            row: dict = {"line": n, "text": residual_secret_scan(redact(text))}
+            row: dict = {"line": n, "text": clean(text)}
             if rotated:
                 row["file"] = name + ".1"
             out.append(row)
