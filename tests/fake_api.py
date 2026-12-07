@@ -14,7 +14,8 @@ class FakeMessagesServer:
 
     With hang=True every request is read and then never answered until the server stops.
     With trickle=True every request gets its headers and then one body byte every 0.2 s, never finishing:
-    a call that a client's read timeout never ends (only killing the client does).
+    a call that a client's read timeout never ends (only killing the client does). A script entry of
+    "trickle" does the same for that one request.
     A script entry may be a callable of the request body (it runs in the request's thread, so it may wait);
     it returns the reply. `responder`, when set, answers every request the script does not.
     `requests` keeps (headers, body) of every request, body decoded from JSON.
@@ -65,7 +66,7 @@ class FakeMessagesServer:
                 if fake.hang:
                     fake._release.wait()
                     return
-                if fake.trickle:
+                if fake.trickle or reply == "trickle":
                     self.send_response(200)
                     self.send_header("content-type", "application/json")
                     self.send_header("content-length", "1000000")

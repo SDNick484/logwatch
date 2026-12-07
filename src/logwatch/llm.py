@@ -315,8 +315,12 @@ def run_tool_loop(
     should_stop: Callable[[], str | None] = lambda: None,
     validate: Callable[[dict], list[str]] = lambda raw: [],
     prompt_cache: bool = False,
+    out: LoopOutcome | None = None,
 ) -> LoopOutcome:
     """Run the model with tools until it calls `note_tool`, or a limit or failure ends it.
+
+    `out`, when given, is filled in place and returned: a caller stopped mid-loop (SIGTERM) still has the
+    exchanges and counts so far.
 
     `execute(name, input)` runs one tool and returns a ToolResult; it must never raise.
     `should_stop()` is asked before every model call and before every tool execution; a
@@ -326,7 +330,8 @@ def run_tool_loop(
     """
     start = clock()
     messages: list[dict] = [{"role": "user", "content": first_message}]
-    out = LoopOutcome(note=None, reason="max_turns")
+    if out is None:
+        out = LoopOutcome(note=None, reason="max_turns")
     nudged = False
     budget_hit = False  # a tool_use was refused for the budget; one more turn is allowed
     turns = 0

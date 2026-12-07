@@ -35,7 +35,7 @@ from .state import Investigation, State
 from .suggest import render_config, suggest_sources
 from .update import run_update
 from .supervisor import run_queue, scrubbed_env, worker_argv
-from .worker import RunResult, claim
+from .worker import RunResult, claim, existing_transcript
 from .worker import main as worker_main
 
 POLL_S = 0.1
@@ -285,11 +285,11 @@ def _run_child(config: Config, config_path: str, state: State, inv: Investigatio
         while proc.poll() is None:
             if time.monotonic() >= stop_at:
                 _stop_child(proc, grace)
-                state.fail(inv.id, "timeout", datetime.now(timezone.utc))
+                state.fail(inv.id, "timeout", datetime.now(timezone.utc), existing_transcript(config, inv.id))
                 return
             time.sleep(POLL_S)
         # A worker that died without finishing its row (killed from outside) leaves it running.
-        state.fail(inv.id, "interrupted", datetime.now(timezone.utc))
+        state.fail(inv.id, "interrupted", datetime.now(timezone.utc), existing_transcript(config, inv.id))
     except BaseException:
         _stop_child(proc, grace)
         raise
@@ -376,7 +376,8 @@ def _investigate(args: argparse.Namespace) -> int:
         recorded = "not recorded"
         if state is not None and inv_id is not None:
             try:
-                state.fail(inv_id, "interrupted", datetime.now(timezone.utc))  # only while it is still running
+                state.fail(inv_id, "interrupted", datetime.now(timezone.utc),  # only while it is still running
+                           existing_transcript(config, inv_id))
                 row = state.get_investigation(inv_id)
                 if row is not None:
                     recorded = f"recorded as {_tty(row.status, 20)}: {_tty(row.reason or row.outcome, 60)}"

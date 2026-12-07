@@ -6,6 +6,11 @@ compare-and-set matches nothing, the row was taken away while the worker ran (re
 killed): the transcript is written and marked superseded, and nothing is sent or remembered. That is what
 makes "never notify twice" hold across a service crash.
 
+SIGTERM (the deadline, the kill switch past its grace, a service stop, the CLI stopping its child) raises
+Terminated in the worker while the run is in progress: the transcript so far is written, marked terminated,
+and the row is left for whoever sent the signal to fail with its own reason. Once the run reaches its finish,
+SIGTERM no longer interrupts it; the worker finishes and exits non-zero.
+
 The worker needs only the investigator's model key. It never reads the notification or Cloudflare tokens,
 and the key lives only in the HTTP header: it is never written to a report, a transcript, or the database.
 """
@@ -14,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import signal
 import sqlite3
 import sys
 from dataclasses import dataclass, field, replace
@@ -35,6 +41,37 @@ from .verdict import CallRecord, memory_row, render_notification, render_report,
 STALE_AFTER = timedelta(minutes=30)
 TRANSCRIPT_MODE = 0o640
 BUDGET_REASONS = ("tool_budget", "input_cap", "output_cap", "max_turns", "max_seconds", "deadline")
+TERMINATED_EXIT = 143  # 128 + SIGTERM
+
+
+class Terminated(BaseException):
+    """SIGTERM reached the worker during a run. A BaseException, so no `except Exception` turns it into a fallback."""
+
+
+_term = {"armed": False, "received": False}
+
+
+def _on_sigterm(signum: int, frame: object) -> None:
+    _term["received"] = True
+    if _term["armed"]:
+        _term["armed"] = False  # one raise: a second SIGTERM must not cut the transcript short
+        raise Terminated()
+
+
+def _disarm() -> None:
+    """From the finish on, SIGTERM is only remembered: the row is closed and the transcript written as usual."""
+    _term["armed"] = False
+
+
+def transcript_path(config: Config, inv_id: int) -> Path:
+    """Where a run's transcript is written. The supervisor and the CLI record it when they fail a stopped run."""
+    return Path(config.state_dir) / "audit" / "investigations" / f"inv-{inv_id}.json"
+
+
+def existing_transcript(config: Config, inv_id: int) -> str:
+    """The transcript path when the worker wrote one, else ""."""
+    path = transcript_path(config, inv_id)
+    return str(path) if path.is_file() else ""
 
 
 def utcnow() -> datetime:
@@ -123,6 +160,30 @@ def fail_own(state: State, inv_id: int, run_token: str, reason: str) -> RunResul
     return RunResult("failed", reason, "", None, "", "", 0, 0, 0.0)
 
 
+def _loop(deps: InvestigatorDeps, ic: Any, inv_id: int, first: str, run_tool: Callable[[str, Any], ToolResult],
+          on_usage: Callable[[dict], None], should_stop: Callable[[], str | None], partial: LoopOutcome) -> LoopOutcome:
+    try:
+        return run_tool_loop(
+            deps.client,  # type: ignore[arg-type]
+            model=ic.model,
+            effort=ic.effort,
+            system=SYSTEM_PROMPT,
+            tools=REGISTRY.definitions(),
+            first_message=first,
+            execute=run_tool,
+            limits=LoopLimits(ic.max_turns, ic.max_seconds, ic.max_input_tokens, ic.max_output_tokens, ic.max_tool_calls),
+            on_usage=on_usage,
+            clock=deps.clock,
+            should_stop=should_stop,
+            validate=schema_errors,
+            prompt_cache=ic.prompt_cache,
+            out=partial,
+        )
+    except Exception as e:  # noqa: BLE001 - a broken run is a fallback report, never a crash
+        print(f"logwatch: investigation {inv_id} failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return LoopOutcome(note=None, reason=f"error:{type(e).__name__}")
+
+
 def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, run_token: str,
              question: str | None, now: Callable[[], datetime]) -> RunResult:
     inv = state.get_investigation(inv_id)
@@ -135,7 +196,7 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
         _finish(state, inv, run_token, status="failed", reason=reason, outcome="", now=start)
         return RunResult("failed", reason, "", None, "", "", 0, 0, 0.0)
 
-    transcript_path = Path(config.state_dir) / "audit" / "investigations" / f"inv-{inv.id}.json"
+    transcript = transcript_path(config, inv.id)
     report_path = Path(config.report_dir) / "investigations" / f"{start.date().isoformat()}-inv-{inv.id}.md"
     outbound = Outbound(ic.max_tool_result_chars, flags(deps.rules))
     known = {}
@@ -146,6 +207,7 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
     records: list[CallRecord] = []
     raw_calls: list[dict] = []
     usage_log: list[dict] = []
+    partial = LoopOutcome(note=None, reason="max_turns")  # filled by the loop as it goes
 
     def run_tool(name: str, args: Any) -> ToolResult:
         res = REGISTRY.call(ctx, name, args)
@@ -159,7 +221,7 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
         cost = call_cost_usd(ic, usage)
         usage_log.append({"usage": usage, "cost_usd": cost})
         try:
-            state.add_usage(now(), PURPOSE, ic.model, usage, str(transcript_path), cost_usd=cost)
+            state.add_usage(now(), PURPOSE, ic.model, usage, str(transcript), cost_usd=cost)
         except sqlite3.Error as e:
             print(f"logwatch: investigation {inv.id}: could not record usage: {type(e).__name__}: {e}", file=sys.stderr)
 
@@ -176,26 +238,53 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
             return "fenced"  # taken away (recovered, timed out, killed): stop spending
         return None
 
-    first = first_message(config, inv, outbound, question)
+    def record(finished: datetime, *, terminated: bool, superseded: bool, status: str, reason: str, outcome: str,
+               loop: LoopOutcome, verdict: dict | None, report: str, cost: float) -> None:
+        body = {
+            "investigation": inv.id,
+            "run_token": run_token,
+            "kind": inv.kind,
+            "source": inv.source,
+            "signature": outbound.clean(inv.signature),  # a finding's subject can be an address
+            "model": ic.model,
+            "started": start.isoformat(),
+            "finished": finished.isoformat(),
+            "terminated": terminated,
+            "superseded": superseded,
+            "status": status,
+            "reason": reason,
+            "outcome": outcome,
+            "loop_reason": loop.reason,
+            "exchanges": loop.exchanges,
+            "calls": raw_calls,
+            "tool_calls": loop.tool_calls,
+            "rejected_calls": loop.rejected_calls,
+            "repairs": loop.repairs,
+            "refusal_category": loop.refusal_category,
+            "flagged": outbound.flagged,
+            "usage": usage_log,
+            "input_tokens": loop.input_tokens,
+            "output_tokens": loop.output_tokens,
+            "cost_usd": cost,
+            "submitted": loop.note,
+            "verdict": verdict,
+            "report_path": report,
+        }
+        try:
+            _write_private(transcript, json.dumps(body, indent=1, default=str))
+        except OSError as e:
+            print(f"logwatch: investigation {inv.id}: could not write the transcript: {e}", file=sys.stderr)
+
     try:
-        loop = run_tool_loop(
-            deps.client,
-            model=ic.model,
-            effort=ic.effort,
-            system=SYSTEM_PROMPT,
-            tools=REGISTRY.definitions(),
-            first_message=first,
-            execute=run_tool,
-            limits=LoopLimits(ic.max_turns, ic.max_seconds, ic.max_input_tokens, ic.max_output_tokens, ic.max_tool_calls),
-            on_usage=on_usage,
-            clock=deps.clock,
-            should_stop=should_stop,
-            validate=schema_errors,
-            prompt_cache=ic.prompt_cache,
-        )
-    except Exception as e:  # noqa: BLE001 - a broken run is a fallback report, never a crash
-        print(f"logwatch: investigation {inv.id} failed: {type(e).__name__}: {e}", file=sys.stderr)
-        loop = LoopOutcome(note=None, reason=f"error:{type(e).__name__}")
+        first = first_message(config, inv, outbound, question)
+        loop = _loop(deps, ic, inv.id, first, run_tool, on_usage, should_stop, partial)
+    except Terminated:
+        # Stopped from outside. The row is not ours to settle: whoever sent SIGTERM fails it with its reason.
+        partial.reason = "terminated"
+        record(now(), terminated=True, superseded=False, status="", reason="terminated", outcome="", loop=partial,
+               verdict=None, report="", cost=sum(u["cost_usd"] for u in usage_log))
+        raise
+    _disarm()
 
     verdict = validate_verdict(loop.note, records, outbound.flagged) if loop.reason == "note" else None
     outcome = outcome_of(loop.reason) if loop.reason != "note" or verdict is not None else "fallback"
@@ -225,48 +314,17 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
     if loop.reason != "fenced":
         ok = _finish(state, inv, run_token, status=status, reason=reason, outcome=outcome, now=finished,
                      verdict=verdict if status == "done" else None, report_path=report,
-                     transcript_path=str(transcript_path), input_tokens=tokens[0], output_tokens=tokens[1], cost_usd=cost)
+                     transcript_path=str(transcript), input_tokens=tokens[0], output_tokens=tokens[1], cost_usd=cost)
     if not ok and report:
         try:
             report_path.unlink()  # a superseded run leaves no report that nothing points to
         except OSError:
             pass
 
-    transcript = {
-        "investigation": inv.id,
-        "run_token": run_token,
-        "kind": inv.kind,
-        "source": inv.source,
-        "signature": outbound.clean(inv.signature),  # a finding's subject can be an address
-        "model": ic.model,
-        "started": start.isoformat(),
-        "finished": finished.isoformat(),
-        "superseded": not ok,
-        "status": status,
-        "reason": reason,
-        "outcome": outcome,
-        "loop_reason": loop.reason,
-        "exchanges": loop.exchanges,
-        "calls": raw_calls,
-        "tool_calls": loop.tool_calls,
-        "rejected_calls": loop.rejected_calls,
-        "repairs": loop.repairs,
-        "refusal_category": loop.refusal_category,
-        "flagged": outbound.flagged,
-        "usage": usage_log,
-        "input_tokens": tokens[0],
-        "output_tokens": tokens[1],
-        "cost_usd": cost,
-        "submitted": loop.note,
-        "verdict": verdict,
-        "report_path": report,
-    }
-    try:
-        _write_private(transcript_path, json.dumps(transcript, indent=1, default=str))
-    except OSError as e:
-        print(f"logwatch: investigation {inv.id}: could not write the transcript: {e}", file=sys.stderr)
+    record(finished, terminated=False, superseded=not ok, status=status, reason=reason, outcome=outcome, loop=loop,
+           verdict=verdict, report=report, cost=cost)
 
-    result = RunResult(status, reason, outcome, verdict if status == "done" else None, report, str(transcript_path),
+    result = RunResult(status, reason, outcome, verdict if status == "done" else None, report, str(transcript),
                        tokens[0], tokens[1], cost, records, not ok)
     if not ok or status != "done":
         return result
@@ -337,10 +395,28 @@ def run_next_in_process(config: Config, state: State, deps: InvestigatorDeps | N
 
 
 def main(argv: list[str], env: Mapping[str, str] = os.environ, stdin: TextIO | None = sys.stdin) -> int:
-    """`investigate-worker <config> <id> <run_token>`. 0 when the run finished done, 1 otherwise, 2 on usage errors.
+    """`investigate-worker <config> <id> <run_token>`. 0 when the run finished done, 1 otherwise, 2 on usage errors,
+    143 when SIGTERM stopped the run (its transcript is written; the row is failed by whoever sent the signal).
 
     An optional owner question is read from stdin (at most 500 characters) when stdin is not a terminal.
     """
+    try:
+        previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    except ValueError:  # not the main thread (tests): no handler, SIGTERM is never raised here
+        previous = None
+    _term.update(armed=previous is not None, received=False)
+    try:
+        return _main(argv, env, stdin)
+    except Terminated:
+        print("logwatch: investigate-worker: stopped by SIGTERM", file=sys.stderr)
+        return TERMINATED_EXIT
+    finally:
+        _term["armed"] = False
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def _main(argv: list[str], env: Mapping[str, str], stdin: TextIO | None) -> int:
     if len(argv) != 3:
         print("usage: logwatch investigate-worker <config> <id> <run_token>", file=sys.stderr)
         return 2
@@ -389,5 +465,7 @@ def main(argv: list[str], env: Mapping[str, str] = os.environ, stdin: TextIO | N
         result = execute(config, state, deps, inv_id, token, question=question)
     finally:
         state.close()
+    if _term["received"]:
+        return TERMINATED_EXIT  # stopped after the finish: the row is closed, but say it was stopped
     return 0 if result.status == "done" and not result.fenced else 1
 

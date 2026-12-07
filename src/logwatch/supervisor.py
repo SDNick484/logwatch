@@ -31,7 +31,7 @@ from .config import Config
 from .controls import kill_switch_set
 from .intake import Trigger, trigger
 from .state import Investigation, State
-from .worker import next_queued
+from .worker import existing_transcript, next_queued
 
 ENV_KEEP = ("PATH", "LANG")
 RECOVER_POLL_S = 0.1
@@ -166,13 +166,13 @@ class Supervisor:
         if code is not None:
             self._child = None
             # A row the worker finished is not running any more, and fail() leaves it as it is.
-            self.state.fail(c.inv_id, c.why or f"worker_exit:{code}", now)
+            self._fail(c.inv_id, c.why or f"worker_exit:{code}", now)
             return
         if c.why:
             if not c.killed:  # still alive a pass after SIGTERM
                 c.proc.kill()
                 c.killed = True
-                self.state.fail(c.inv_id, c.why, now)
+                self._fail(c.inv_id, c.why, now)
             return
         why = "timeout" if now >= c.stop_at else ("kill_switch" if kill_due else "")
         if why:
@@ -186,18 +186,18 @@ class Supervisor:
             # Claimed but no worker recorded: a CLI run in its own process, or a start cut short. Nothing can be
             # signalled; once past its deadline and grace it is failed, which fences out anything still running.
             if overdue:
-                self.state.fail(row.id, "timeout", now)
+                self._fail(row.id, "timeout", now)
             return
         signalled = self._signalled.pop(row.id, None)
         if not self._ours(row):
-            self.state.fail(row.id, signalled or "interrupted", now)
+            self._fail(row.id, signalled or "interrupted", now)
             if signalled is None:
                 self._requeue(row.id, now)  # a service-owned run gets its one retry; a CLI run never does
             return
         if signalled is not None:
             # still alive a pass after SIGTERM: SIGKILL, and the row is settled (failed rows are not watched)
             self._signal(row.pid, signal.SIGKILL)
-            self.state.fail(row.id, signalled, now)
+            self._fail(row.id, signalled, now)
             return
         why = "timeout" if overdue else ("kill_switch" if kill_due else "")
         if why:
@@ -222,13 +222,17 @@ class Supervisor:
             proc = self._spawn(worker_argv(self.config_path, inv.id, token), scrubbed_env(self.env, ic.api_key_env))
         except Exception as e:  # noqa: BLE001 - one row fails; the next pass takes the next one
             print(f"logwatch: investigation {inv.id}: could not start the worker: {type(e).__name__}: {e}", file=sys.stderr)
-            self.state.fail(inv.id, "error:spawn", now)
+            self._fail(inv.id, "error:spawn", now)
             return
         self._child = _Child(proc, inv.id, token, now + timedelta(seconds=ic.max_seconds) + self._grace)
         try:
             self.state.set_pid(inv.id, token, proc.pid)
         except sqlite3.Error as e:  # the child is still tracked through its handle
             print(f"logwatch: investigation {inv.id}: could not record the worker pid: {type(e).__name__}", file=sys.stderr)
+
+    def _fail(self, inv_id: int, reason: str, now: datetime) -> None:
+        """Fail a row without its token, recording the transcript a stopped worker left (SIGTERM writes one)."""
+        self.state.fail(inv_id, reason, now, existing_transcript(self.config, inv_id))
 
     def _signal(self, pid: int, sig: int) -> None:
         try:
@@ -257,7 +261,7 @@ class Supervisor:
             if alive:
                 assert row.pid is not None
                 self._terminate_pid(row)
-            self.state.fail(row.id, "interrupted", self._now())
+            self._fail(row.id, "interrupted", self._now())
             requeued = self._requeue(row.id, now)
             if requeued is not None:
                 new.append(requeued)
@@ -321,7 +325,7 @@ class Supervisor:
                     self._sleep(SHUTDOWN_POLL_S)
         self._child = None
         now = self._now()
-        self.state.fail(c.inv_id, c.why or "interrupted", now)
+        self._fail(c.inv_id, c.why or "interrupted", now)
         if not c.why:
             self._requeue(c.inv_id, now)
 

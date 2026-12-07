@@ -532,11 +532,16 @@ class State:
         )
         return cur.rowcount == 1
 
-    def fail(self, id: int, reason: str, now: datetime) -> None:
-        """Supervisor and crash recovery: fail a queued or running row without its token (fences the worker out)."""
+    def fail(self, id: int, reason: str, now: datetime, transcript_path: str = "") -> None:
+        """Supervisor and crash recovery: fail a queued or running row without its token (fences the worker out).
+
+        transcript_path: the transcript a stopped worker left, recorded when given.
+        """
         self._db.execute(
-            "UPDATE investigations SET status='failed', reason=?, finished=? WHERE id=? AND status IN ('queued','running')",
-            (reason, now.timestamp(), id),
+            "UPDATE investigations SET status='failed', reason=?, finished=?, "
+            "transcript_path=CASE WHEN ?='' THEN transcript_path ELSE ? END "
+            "WHERE id=? AND status IN ('queued','running')",
+            (reason, now.timestamp(), transcript_path, transcript_path, id),
         )
 
     def set_status(self, id: int, status: str, reason: str, now: datetime) -> None:

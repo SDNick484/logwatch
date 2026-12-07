@@ -77,7 +77,7 @@ investigator:
   enabled: true
   base_url: {base}
   api_key_env: LOGWATCH_INVESTIGATOR_API_KEY
-sources:
+{inv}sources:
   - name: app
     service: app-svc
     logs:
@@ -85,12 +85,12 @@ sources:
 """
 
 
-def write_config(tmp_path, base_url):
+def write_config(tmp_path, base_url, **inv):
     log = tmp_path / "app.log"
     log.write_text("".join(line + "\n" for line in LOG_LINES))
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG.format(state=tmp_path / "state", reports=tmp_path / "reports", rules=ROOT / "rules" / "default.yaml",
-                                  base=base_url, log=log))
+                                  base=base_url, log=log, inv="".join(f"  {k}: {v}\n" for k, v in inv.items())))
     return path
 
 
@@ -434,3 +434,56 @@ def test_past_the_row_deadline_is_budget_exhausted(tmp_path):
     result = execute(config, state, deps(client), inv_id, TOKEN, now=lambda: next(times, NOW + timedelta(hours=1)))
     assert (result.status, result.outcome, result.reason) == ("done", "budget_exhausted", "deadline")
     assert client.bodies == []
+
+
+# -- SIGTERM: a stopped worker still leaves its transcript ---------------------------------
+
+def test_terminated_mid_loop_writes_the_transcript_and_leaves_the_row(tmp_path):
+    from logwatch.worker import Terminated
+
+    config, state = setup(tmp_path)
+    inv_id = queued_and_claimed(config, state)
+    try:
+        execute(config, state, deps(Script(resp(read_log()), Terminated())), inv_id, TOKEN, now=lambda: NOW)
+    except Terminated:
+        pass
+    else:
+        raise AssertionError("Terminated must reach the caller")
+    row = state.get_investigation(inv_id)
+    assert (row.status, row.run_token) == ("running", TOKEN)  # the supervisor or CLI owns the reason
+    (text,) = transcripts(tmp_path)
+    t = json.loads(text)
+    assert (t["terminated"], t["superseded"], t["status"], t["loop_reason"]) == (True, False, "", "terminated")
+    assert [c["name"] for c in t["calls"]] == ["read_log"] and len(t["exchanges"]) == 1
+    assert t["input_tokens"] == 1000 and len(t["usage"]) == 1 and t["report_path"] == ""
+    assert messages(state) == [] and memory(state) == []
+
+
+def test_supervisor_deadline_kill_leaves_a_terminated_transcript(tmp_path):
+    from logwatch.config import load_config
+    from logwatch.supervisor import Supervisor
+
+    with FakeMessagesServer([resp(read_log()), "trickle"]) as api:
+        path = write_config(tmp_path, api.base_url, max_seconds=2, worker_grace_s=1)
+        config = load_config(path)
+        state = State(tmp_path / "state" / "logwatch.db")
+        inv_id = trigger(config, state, tier1_trigger("app", "service_down", "Service down: app", "crashed", None), _now()).id
+        sup = Supervisor(config, str(path), state, {"PATH": os.environ.get("PATH", ""), "LOGWATCH_INVESTIGATOR_API_KEY": KEY})
+        try:
+            end = time.monotonic() + 30
+            sup.tick()
+            assert sup.busy
+            while time.monotonic() < end and (sup.busy or state.get_investigation(inv_id).status == "running"):
+                time.sleep(1.0)  # about the service's pace: SIGKILL follows SIGTERM one pass later
+                sup.tick()
+        finally:
+            sup.shutdown()
+        row = state.get_investigation(inv_id)
+        state.close()
+    assert len(api.requests) == 2
+    assert (row.status, row.reason) == ("failed", "timeout")
+    assert row.transcript_path and Path(row.transcript_path).name == f"inv-{inv_id}.json"
+    t = json.loads(Path(row.transcript_path).read_text())
+    assert t["terminated"] is True and t["loop_reason"] == "terminated"
+    assert [c["name"] for c in t["calls"]] == ["read_log"] and len(t["exchanges"]) == 1
+    assert KEY not in Path(row.transcript_path).read_text()

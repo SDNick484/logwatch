@@ -303,6 +303,8 @@ def test_a_drip_fed_response_is_ended_by_the_cli_deadline(env, go):
     (row,) = env.rows()
     assert (row.status, row.reason) == ("failed", "timeout")
     assert "[failed: timeout]" in out
+    # SIGTERM within the grace: the worker wrote what it had, and the CLI recorded where
+    assert json.loads(Path(row.transcript_path).read_text())["terminated"] is True
 
 
 def test_ctrl_c_stops_the_child_and_prints_the_recorded_status(env, monkeypatch, capsys):
