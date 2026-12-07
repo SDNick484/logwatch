@@ -14,13 +14,15 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
 
 import httpx
 
 from .cluster import Cluster
 from .redact import mask_addresses, residual_secret_scan
-from .tools import ToolResult
+
+if TYPE_CHECKING:
+    from .tools import ToolResult
 
 CATEGORIES = ("app_error", "security", "performance", "config", "benign", "unknown")
 SEVERITIES = ("low", "medium", "high")
@@ -284,6 +286,15 @@ def _well_formed(resp: Any) -> bool:
     )
 
 
+def _verdict_errors(validate: Callable[[dict], list[str]], args: Any) -> list[str]:
+    if not isinstance(args, dict):
+        return ["The verdict input must be an object."]
+    try:
+        return list(validate(args))
+    except Exception:  # noqa: BLE001 - a broken validator is an invalid verdict, not a crash
+        return ["The verdict could not be validated."]
+
+
 BUDGET_MESSAGE = "Tool call budget reached. Call submit_verdict now."
 
 
@@ -317,7 +328,10 @@ def run_tool_loop(
     out = LoopOutcome(note=None, reason="max_turns")
     nudged = False
     budget_hit = False  # a tool_use was refused for the budget; one more turn is allowed
-    for _ in range(limits.max_turns):
+    turns = 0
+    malformed = 0
+    while turns < limits.max_turns:
+        turns += 1
         if (why := should_stop()) is not None:
             out.reason = why
             return out
@@ -350,6 +364,9 @@ def run_tool_loop(
         resp: Any = None
         error: str | None = None
         for _attempt in range(2):  # one retry, on transport errors only
+            if _attempt and (why := should_stop()) is not None:
+                out.reason = why
+                return out
             try:
                 resp = client.create(body, timeout=max(1.0, limits.max_seconds - (clock() - start)))
                 error = None
@@ -368,6 +385,10 @@ def run_tool_loop(
             out.output_tokens += output_tokens_of(resp["usage"])
             on_usage(resp["usage"])
         if not _well_formed(resp):
+            malformed += 1
+            if malformed == 1:  # one re-send, not appended to the conversation, not a turn
+                turns -= 1
+                continue
             out.reason = "malformed_response"
             return out
         if "model" in resp and resp["model"] != model:
@@ -385,6 +406,7 @@ def run_tool_loop(
             results: list[dict] = []
             verdict: Any = None
             has_verdict = False
+            verdict_bad = False
             was_over_budget = budget_hit
             for block in uses:
                 name, args, use_id = block.get("name"), block.get("input"), block.get("id")
@@ -393,7 +415,8 @@ def run_tool_loop(
                         results.append({"type": "tool_result", "tool_use_id": use_id, "content": "Verdict ignored."})
                         continue
                     has_verdict, verdict = True, args
-                    errors = validate(args) if isinstance(args, dict) else ["The verdict input must be an object."]
+                    errors = _verdict_errors(validate, args)
+                    verdict_bad = bool(errors)
                     if errors:
                         results.append({"type": "tool_result", "tool_use_id": use_id,
                                         "content": "\n".join(errors), "is_error": True})
@@ -406,6 +429,7 @@ def run_tool_loop(
                                     "content": BUDGET_MESSAGE, "is_error": True})
                     continue
                 if (why := should_stop()) is not None:
+                    out.exchanges[-1]["tool_results"] = results
                     out.reason = why
                     return out
                 res = execute(str(name), args)
@@ -417,8 +441,7 @@ def run_tool_loop(
                 results.append(result)
             out.exchanges[-1]["tool_results"] = results
             if has_verdict:
-                bad = not isinstance(verdict, dict) or bool(validate(verdict))
-                if not bad:
+                if not verdict_bad:
                     out.note, out.reason = verdict, "note"
                     return out
                 if out.repairs >= 1:
@@ -434,6 +457,9 @@ def run_tool_loop(
                 nudged = True
                 results.append({"type": "text", "text": NUDGE})
             messages.append({"role": "user", "content": results})
+        elif stop == "end_turn" and budget_hit:
+            out.reason = "tool_budget"
+            return out
         elif stop == "end_turn" and not nudged:
             nudged = True
             messages.append({"role": "user", "content": NUDGE})

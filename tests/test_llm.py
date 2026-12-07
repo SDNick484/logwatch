@@ -493,9 +493,73 @@ def test_invalid_verdict_twice():
 
 
 def test_garbage_twice_ends_without_exception():
-    client = Seq(answer({"type": "text", "text": "x"}, stop="end_turn"), {"nope": 1}, {"nope": 2})
+    client = Seq({"nope": 1}, {"nope": 2})
     out, _ = run8(client)
-    assert out.reason == "malformed_response" and out.note is None
+    assert out.reason == "malformed_response" and out.note is None and len(client.bodies) == 2
+
+
+def test_garbage_then_valid_continues():
+    client = Seq({"nope": 1}, VERDICT)
+    out, _ = run8(client)
+    assert out.reason == "note" and len(client.bodies) == 2 and client.bodies[0]["messages"] == client.bodies[1]["messages"]
+
+
+def test_budget_then_end_turn_is_tool_budget():
+    lim = LoopLimits(8, 90, 60000, 8000, max_tool_calls=2)
+    end = answer({"type": "text", "text": "x"}, stop="end_turn")
+    client = Seq(answer(tool_use("t1"), tool_use("t2"), tool_use("t3")), end, end)
+    out, _ = run8(client, limits=lim)
+    assert out.reason == "tool_budget" and len(client.bodies) == 2
+
+
+def test_second_verdict_block_ignored():
+    client = Seq(answer(tool_use("v1", "submit_verdict", {"a": 1}), tool_use("v2", "submit_verdict", {"a": 2})))
+    out, _ = run8(client)
+    assert out.note == {"a": 1} and out.exchanges[0]["tool_results"][1]["content"] == "Verdict ignored."
+
+
+def test_non_dict_verdict_goes_through_repair():
+    client = Seq(answer(tool_use("v1", "submit_verdict", "oops")), VERDICT)
+    out, _ = run8(client)
+    assert out.reason == "note" and out.repairs == 1
+    assert client.bodies[1]["messages"][2]["content"][0]["is_error"]
+
+
+def test_validator_exception_is_invalid_not_crash():
+    def boom(raw):
+        raise RuntimeError("x")
+    client = Seq(VERDICT, VERDICT)
+    out, _ = run8(client, validate=boom)
+    assert out.reason == "invalid_verdict"
+
+
+def test_budget_refusal_alongside_invalid_verdict():
+    lim = LoopLimits(8, 90, 60000, 8000, max_tool_calls=0)
+    client = Seq(answer(tool_use("t1"), tool_use("v1", "submit_verdict", {"a": 1})), VERDICT)
+    out, calls = run8(client, limits=lim, validate=lambda r: ["bad"] if r == {"a": 1} else [])
+    assert calls == [] and out.reason == "note" and out.repairs == 1
+
+
+def test_stop_mid_response_keeps_executed_results_in_audit():
+    n = {"i": 0}
+
+    def stop():
+        n["i"] += 1
+        return "kill_switch" if n["i"] >= 3 else None  # model call, tool 1, tool 2 -> stop
+    client = Seq(answer(tool_use("t1"), tool_use("t2")))
+    out, calls = run8(client, should_stop=stop)
+    assert out.reason == "kill_switch" and calls == ["probe"] and len(out.exchanges[0]["tool_results"]) == 1
+
+
+def test_no_second_transport_attempt_after_stop():
+    n = {"i": 0}
+
+    def stop():
+        n["i"] += 1
+        return "deadline" if n["i"] >= 2 else None
+    client = Seq(httpx.ConnectError("x"), NOTE)
+    out, _ = run8(client, should_stop=stop)
+    assert out.reason == "deadline" and len(client.bodies) == 1
 
 
 def test_model_mismatch():
