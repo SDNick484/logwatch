@@ -267,13 +267,53 @@ def test_migrates_v1_rows(tmp_path):
     expected = [("queued", "", ""), ("done", "", "complete"), ("skipped", "budget", ""), ("failed", "max_turns", "")]
     s = State(path)
     assert view(s) == expected
-    assert s.get_investigation(3).status == "skipped:budget"  # shim view still reads the old strings
-    assert s.get_investigation(3, legacy=False).status == "skipped"
+    assert s.get_investigation(3, legacy=True).status == "skipped:budget"  # shim view reads the old strings
+    assert s.get_investigation(3).status == "skipped"
     assert s.get_investigation(3).note is None and s.get_investigation(2).note == {"cause": "c"}
     s.close()
     s = State(path)
     assert view(s) == expected
     s.close()
+
+
+def test_migration_runs_once(tmp_path):
+    s = _state(tmp_path)
+    a = s.add_investigation("sig", "cluster", "app", "t", {}, NOW, status="done")  # new-schema row, outcome ''
+    s.close()
+    s = _state(tmp_path)
+    assert s.get_investigation(a).outcome == ""
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 1
+    s.close()
+
+
+def _open_v1(path, barrier):
+    barrier.wait(10)
+    State(path).close()
+
+
+def test_concurrent_open_of_v1_database(tmp_path):
+    import multiprocessing as mp
+    import sqlite3
+
+    for trial in range(8):
+        path = tmp_path / f"v1-{trial}.db"
+        db = sqlite3.connect(path)
+        db.execute(_V1_TABLE)
+        db.execute("INSERT INTO investigations (signature, kind, source, title, payload, requested, status) "
+                   "VALUES ('s','tier1','app','t','{}',0,'pending')")
+        db.commit()
+        db.close()
+        ctx = mp.get_context("spawn")
+        barrier = ctx.Barrier(4)
+        procs = [ctx.Process(target=_open_v1, args=(path, barrier)) for _ in range(4)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(60)
+        assert [p.exitcode for p in procs] == [0, 0, 0, 0]
+        s = State(path)
+        assert [r.status for r in s.list_investigations(NOW - timedelta(days=99999))] == ["queued"]
+        s.close()
 
 
 def test_queue_lifecycle(tmp_path):
@@ -293,14 +333,14 @@ def test_queue_lifecycle(tmp_path):
     assert s.started_since(NOW - timedelta(hours=1)) == 1
     assert s.finish(a, "tok", status="done", reason="", outcome="complete", now=NOW, verdict={"cause": "x"},
                     report_path="r.md", transcript_path="t.json", input_tokens=5, output_tokens=2, cost_usd=0.01)
-    row = s.get_investigation(a, legacy=False)
+    row = s.get_investigation(a)
     assert (row.status, row.outcome, row.verdict, row.report_path, row.transcript_path, row.input_tokens,
             row.cost_usd) == ("done", "complete", {"cause": "x"}, "r.md", "t.json", 5, 0.01)
     c = s.add_investigation("sig3", "cluster", "app3", "t", {}, NOW, status="queued")
     s.set_status(c, "skipped", "stale", NOW)
     assert [(i.id, i.reason) for i in s.list_investigations(NOW - timedelta(days=1), "skipped")] == [(b, "budget"), (c, "stale")]
     s.set_status(a, "skipped", "stale", NOW)  # not queued: unchanged
-    assert s.get_investigation(a, legacy=False).status == "done"
+    assert s.get_investigation(a).status == "done"
 
 
 def test_claim_is_exclusive(tmp_path):
@@ -326,7 +366,7 @@ def test_finish_fenced_by_token(tmp_path):
     s, (a, _) = _queue(tmp_path)
     s.claim(a, "right", "w", NOW + timedelta(minutes=3), NOW)
     assert s.finish(a, "wrong", status="done", reason="", outcome="complete", now=NOW) is False
-    assert s.get_investigation(a, legacy=False).status == "running"
+    assert s.get_investigation(a).status == "running"
     assert s.finish(a, "right", status="done", reason="", outcome="complete", now=NOW) is True
     assert s.finish(a, "right", status="failed", reason="again", outcome="", now=NOW) is False
 
@@ -336,7 +376,7 @@ def test_finish_after_fail_is_rejected(tmp_path):
     s.claim(a, "old", "w", NOW + timedelta(minutes=3), NOW)
     s.fail(a, "interrupted", NOW)
     assert s.finish(a, "old", status="done", reason="", outcome="complete", now=NOW) is False
-    row = s.get_investigation(a, legacy=False)
+    row = s.get_investigation(a)
     assert (row.status, row.reason) == ("failed", "interrupted")
 
 
@@ -354,4 +394,5 @@ def test_active_for_source_and_ran_for_signature(tmp_path):
     s.claim(q, "t", "w", NOW + timedelta(minutes=3), NOW)
     assert s.ran_for_signature("sig", since)
     assert s.active_for_source("other", since) is None
-    assert {old, sk} and s.active_for_source("app", since).status == "running"
+    assert s.active_for_source("app", since).status == "running"
+    assert old != sk

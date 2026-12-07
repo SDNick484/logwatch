@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -113,6 +114,7 @@ class HistoryRow:
     suspicious: bool | None
 
 
+_SCHEMA_VERSION = 1  # PRAGMA user_version once the queue columns exist
 _INV_COLS = (
     "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
     "deadline, alert_id, retry_of, verdict, report_path, transcript_path, input_tokens, output_tokens, cost_usd, note"
@@ -161,7 +163,14 @@ class State:
         """
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(db_path), isolation_level=None, timeout=busy_timeout_s)
-        self._db.execute("PRAGMA journal_mode=WAL")
+        for attempt in range(50):  # switching to WAL does not honour the busy timeout when openers race
+            try:
+                self._db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.05)
         self._db.executescript(_SCHEMA)
         self._migrate()
 
@@ -340,20 +349,34 @@ class State:
         return out
 
     def _migrate(self) -> None:
-        """Bring an investigations table from the first investigator up to the queue schema. Idempotent."""
-        have = {r[1] for r in self._db.execute("PRAGMA table_info(investigations)")}
-        for name, decl in _INV_ADDED:
-            if name not in have:
-                self._db.execute(f"ALTER TABLE investigations ADD COLUMN {name} {decl}")
-        self._db.execute("UPDATE investigations SET status='queued' WHERE status='pending'")
-        self._db.execute("UPDATE investigations SET outcome='complete' WHERE status='done' AND outcome=''")
-        self._db.execute(
-            "UPDATE investigations SET reason=substr(status, 9), status='skipped' WHERE status LIKE 'skipped:%'"
-        )
-        self._db.execute(
-            "UPDATE investigations SET reason=substr(status, 9), status='failed' WHERE status LIKE 'no_note:%'"
-        )
-        self._db.execute("CREATE INDEX IF NOT EXISTS investigations_status ON investigations (status, requested)")
+        """Bring an investigations table from the first investigator up to the queue schema, once.
+
+        The whole migration runs in one write transaction (user_version is the marker), so two processes opening
+        an old database at once cannot both add a column or rewrite rows twice.
+        """
+        if self._db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if self._db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                have = {r[1] for r in self._db.execute("PRAGMA table_info(investigations)")}
+                for name, decl in _INV_ADDED:
+                    if name not in have:
+                        self._db.execute(f"ALTER TABLE investigations ADD COLUMN {name} {decl}")
+                self._db.execute("UPDATE investigations SET status='queued' WHERE status='pending'")
+                self._db.execute("UPDATE investigations SET outcome='complete' WHERE status='done' AND outcome=''")
+                self._db.execute(
+                    "UPDATE investigations SET reason=substr(status, 9), status='skipped' WHERE status LIKE 'skipped:%'"
+                )
+                self._db.execute(
+                    "UPDATE investigations SET reason=substr(status, 9), status='failed' WHERE status LIKE 'no_note:%'"
+                )
+                self._db.execute("CREATE INDEX IF NOT EXISTS investigations_status ON investigations (status, requested)")
+                self._db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _split_legacy(status: str) -> tuple[str, str, str]:
@@ -497,8 +520,8 @@ class State:
         )
         return [_investigation(r, legacy=True) for r in rows]
 
-    def get_investigation(self, id: int, legacy: bool = True) -> Investigation | None:
-        """One row. legacy=True (the default until Task 10) reports status as the old pending/skipped:<why> string."""
+    def get_investigation(self, id: int, legacy: bool = False) -> Investigation | None:
+        """One row. legacy=True (old investigator call sites; Task 10 removes it) reports status as the old string."""
         row = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE id=?", (id,)).fetchone()
         return _investigation(row, legacy) if row else None
 

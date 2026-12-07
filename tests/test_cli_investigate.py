@@ -85,7 +85,7 @@ class Setup:
     def manual(self):
         s = self.state()
         try:
-            return [s.get_investigation(i) for (i,) in s._db.execute("SELECT id FROM investigations WHERE kind='manual' ORDER BY id")]
+            return [s.get_investigation(i, legacy=True) for (i,) in s._db.execute("SELECT id FROM investigations WHERE kind='manual' ORDER BY id")]
         finally:
             s.close()
 

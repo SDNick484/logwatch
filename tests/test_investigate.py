@@ -281,7 +281,7 @@ def test_run_investigation_takes_one_request_and_returns_the_outcome(tmp_path):
     outcome = run_investigation(config, state, deps(Script(note())), inv, NOW)
     assert outcome.status == "done" and outcome.note["cause"].startswith("The worker")
     assert outcome.input_tokens == 1000 and outcome.output_tokens == 100
-    row = state.get_investigation(inv.id)
+    row = state.get_investigation(inv.id, legacy=True)
     assert row.status == "done" and row.note == outcome.note and row.input_tokens == 1000
     assert state.outbox_pending() == []  # delivery is the caller's job
 

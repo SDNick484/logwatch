@@ -442,7 +442,7 @@ def run_manual(
     else:
         signature, src_name, title, payload = _cluster_request(state, cluster)  # type: ignore[arg-type]
     inv_id = state.add_manual_investigation(signature, src_name, title, payload, now)
-    inv = state.get_investigation(inv_id)
+    inv = state.get_investigation(inv_id, legacy=True)
     assert inv is not None
     if cluster is not None and any(r.suspicious for r in state.cluster_history(cluster, 30)):
         # Same rule as the automatic path: text that addressed an AI reader is not given to a model with tools.
