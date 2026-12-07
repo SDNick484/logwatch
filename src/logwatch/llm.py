@@ -20,6 +20,7 @@ import httpx
 
 from .cluster import Cluster
 from .redact import mask_addresses, residual_secret_scan
+from .tools import ToolResult
 
 CATEGORIES = ("app_error", "security", "performance", "config", "benign", "unknown")
 SEVERITIES = ("low", "medium", "high")
@@ -247,15 +248,20 @@ class LoopLimits:
     max_seconds: float
     max_input_tokens: int
     max_output_tokens: int
+    max_tool_calls: int = 12
 
 
 @dataclass
 class LoopOutcome:
-    note: dict | None  # the submit_note input, unvalidated; None when the loop ended without one
+    note: dict | None  # the verdict tool's input, unvalidated; None when the loop ended without one
     reason: str  # "note", or why there is no note
     input_tokens: int = 0  # including cache reads and writes
     output_tokens: int = 0
     exchanges: list[dict] = field(default_factory=list)  # every request body and response, for the audit
+    tool_calls: int = 0  # executed non-verdict tool calls
+    rejected_calls: int = 0  # executed calls whose result was an error
+    repairs: int = 0  # verdict repair turns used (0 or 1)
+    refusal_category: str | None = None
 
 
 def input_tokens_of(usage: Any) -> int:
@@ -278,6 +284,9 @@ def _well_formed(resp: Any) -> bool:
     )
 
 
+BUDGET_MESSAGE = "Tool call budget reached. Call submit_verdict now."
+
+
 def run_tool_loop(
     client: ToolClient,
     *,
@@ -286,23 +295,32 @@ def run_tool_loop(
     system: str,
     tools: list[dict],
     first_message: str,
-    execute: Callable[[str, Any], tuple[str, bool]],
+    execute: Callable[[str, Any], ToolResult],
     limits: LoopLimits,
     on_usage: Callable[[dict], None] = lambda usage: None,
     clock: Callable[[], float] = time.monotonic,
-    note_tool: str = "submit_note",
+    note_tool: str = "submit_verdict",
+    should_stop: Callable[[], str | None] = lambda: None,
+    validate: Callable[[dict], list[str]] = lambda raw: [],
+    prompt_cache: bool = False,
 ) -> LoopOutcome:
     """Run the model with tools until it calls `note_tool`, or a limit or failure ends it.
 
-    `execute(name, input)` runs one tool and returns (content, is_error); it must never
-    raise. Each response's content is appended to the conversation unchanged (thinking
-    blocks included), followed by one user message with a tool_result for every tool_use.
+    `execute(name, input)` runs one tool and returns a ToolResult; it must never raise.
+    `should_stop()` is asked before every model call and before every tool execution; a
+    reason ends the loop. Each response's content is appended to the conversation unchanged
+    (thinking blocks included), followed by one user message with a tool_result for every
+    tool_use.
     """
     start = clock()
     messages: list[dict] = [{"role": "user", "content": first_message}]
     out = LoopOutcome(note=None, reason="max_turns")
     nudged = False
+    budget_hit = False  # a tool_use was refused for the budget; one more turn is allowed
     for _ in range(limits.max_turns):
+        if (why := should_stop()) is not None:
+            out.reason = why
+            return out
         remaining = limits.max_seconds - (clock() - start)
         if remaining <= 0:
             out.reason = "max_seconds"
@@ -321,6 +339,8 @@ def run_tool_loop(
         }
         if effort:
             body["output_config"] = {"effort": effort}
+        if prompt_cache:
+            body["cache_control"] = {"type": "ephemeral"}
         estimate = len(json.dumps(body)) // 3 + 1  # conservative: about 3 characters per token
         if out.input_tokens + estimate > limits.max_input_tokens:
             out.reason = "input_cap"
@@ -350,6 +370,9 @@ def run_tool_loop(
         if not _well_formed(resp):
             out.reason = "malformed_response"
             return out
+        if "model" in resp and resp["model"] != model:
+            out.reason = "model_mismatch"
+            return out
 
         stop = resp.get("stop_reason")
         content = resp["content"]
@@ -360,28 +383,67 @@ def run_tool_loop(
                 out.reason = "malformed_response"
                 return out
             results: list[dict] = []
-            note: dict | None = None
+            verdict: Any = None
+            has_verdict = False
+            was_over_budget = budget_hit
             for block in uses:
                 name, args, use_id = block.get("name"), block.get("input"), block.get("id")
                 if name == note_tool:
-                    if note is None and isinstance(args, dict):
-                        note = args
-                    results.append({"type": "tool_result", "tool_use_id": use_id, "content": "Note received."})
+                    if has_verdict:  # only the first verdict in a response counts
+                        results.append({"type": "tool_result", "tool_use_id": use_id, "content": "Verdict ignored."})
+                        continue
+                    has_verdict, verdict = True, args
+                    errors = validate(args) if isinstance(args, dict) else ["The verdict input must be an object."]
+                    if errors:
+                        results.append({"type": "tool_result", "tool_use_id": use_id,
+                                        "content": "\n".join(errors), "is_error": True})
+                    else:
+                        results.append({"type": "tool_result", "tool_use_id": use_id, "content": "Verdict received."})
                     continue
-                text, is_error = execute(str(name), args)
-                result: dict[str, Any] = {"type": "tool_result", "tool_use_id": use_id, "content": text}
-                if is_error:
+                if out.tool_calls >= limits.max_tool_calls:
+                    budget_hit = True
+                    results.append({"type": "tool_result", "tool_use_id": use_id,
+                                    "content": BUDGET_MESSAGE, "is_error": True})
+                    continue
+                if (why := should_stop()) is not None:
+                    out.reason = why
+                    return out
+                res = execute(str(name), args)
+                out.tool_calls += 1
+                result: dict[str, Any] = {"type": "tool_result", "tool_use_id": use_id, "content": res.text}
+                if res.is_error:
                     result["is_error"] = True
+                    out.rejected_calls += 1
                 results.append(result)
             out.exchanges[-1]["tool_results"] = results
-            if note is not None:
-                out.note, out.reason = note, "note"
+            if has_verdict:
+                bad = not isinstance(verdict, dict) or bool(validate(verdict))
+                if not bad:
+                    out.note, out.reason = verdict, "note"
+                    return out
+                if out.repairs >= 1:
+                    out.note = verdict if isinstance(verdict, dict) else None
+                    out.reason = "invalid_verdict"
+                    return out
+                out.repairs += 1
+            elif was_over_budget:
+                out.reason = "tool_budget"
                 return out
+            output_left = limits.max_output_tokens - out.output_tokens
+            if (limits.max_tool_calls - out.tool_calls <= 1 or output_left < MAX_TOKENS) and not (has_verdict or budget_hit or nudged):
+                nudged = True
+                results.append({"type": "text", "text": NUDGE})
             messages.append({"role": "user", "content": results})
         elif stop == "end_turn" and not nudged:
             nudged = True
             messages.append({"role": "user", "content": NUDGE})
         else:
+            if stop == "refusal":
+                details = resp.get("stop_details")
+                cat = details.get("category") if isinstance(details, dict) else None
+                out.refusal_category = cat if isinstance(cat, str) else None
             out.reason = "end_turn" if stop == "end_turn" else f"stop:{stop}"
             return out
+    if budget_hit:
+        out.reason = "tool_budget"
     return out

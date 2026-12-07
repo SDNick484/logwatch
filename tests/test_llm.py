@@ -254,6 +254,7 @@ def test_clients_without_usage_still_work(tmp_path):
 # -- the tool-use loop ------------------------------------------------------------------
 
 from logwatch.llm import NUDGE, AnthropicToolClient, LoopLimits, run_tool_loop  # noqa: E402
+from logwatch.tools import ToolResult  # noqa: E402
 
 LIMITS = LoopLimits(max_turns=6, max_seconds=90, max_input_tokens=60000, max_output_tokens=8000)
 TOOLS = [{"name": "probe", "description": "d", "strict": True,
@@ -288,10 +289,11 @@ def loop(client, limits=LIMITS, execute=None, effort="medium", clock=lambda: 0.0
 
     def run(name, args):
         calls.append((name, args))
-        return (execute or (lambda n, a: (f"result of {n}", False)))(name, args)
+        text, is_error = (execute or (lambda n, a: (f"result of {n}", False)))(name, args)
+        return ToolResult(text, text, None, is_error)
 
     out = run_tool_loop(client, model="claude-sonnet-5-5", effort=effort, system="sys", tools=TOOLS,
-                        first_message="first", execute=run, limits=limits, clock=clock)
+                        first_message="first", execute=run, limits=limits, clock=clock, note_tool="submit_note")
     return out, calls
 
 
@@ -412,3 +414,119 @@ def test_http_error_from_tool_client_is_no_note():
                                  http_client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(400, json={}))))
     out, _ = loop(client)
     assert out.note is None and out.reason == "error:HTTPStatusError" and len(out.exchanges) == 1
+
+
+# -- Task 8: budgets, stop checks, verdict repair, caching, model check ------------------
+
+def run8(client, *, execute=None, limits=LIMITS, **kw):
+    calls = []
+
+    def run(name, args):
+        calls.append(name)
+        if execute:
+            return execute(name, args)
+        return ToolResult(f"result of {name}", "x", None, False)
+
+    out = run_tool_loop(client, model="claude-sonnet-5-5", effort="medium", system="sys", tools=TOOLS,
+                        first_message="first", execute=run, limits=limits, **kw)
+    return out, calls
+
+
+VERDICT = answer(tool_use("v1", "submit_verdict", {"cause": "c"}))
+
+
+def test_tool_call_budget_then_one_last_turn():
+    lim = LoopLimits(8, 90, 60000, 8000, max_tool_calls=2)
+    client = Seq(answer(tool_use("t1"), tool_use("t2"), tool_use("t3")), answer(tool_use("t4")))
+    out, calls = run8(client, limits=lim)
+    assert calls == ["probe", "probe"] and out.reason == "tool_budget" and out.tool_calls == 2
+    res = client.bodies[1]["messages"][2]["content"]
+    assert res[2]["is_error"] and res[2]["content"] == "Tool call budget reached. Call submit_verdict now."
+    # a verdict on the extra turn is accepted
+    client = Seq(answer(tool_use("t1"), tool_use("t2"), tool_use("t3")), VERDICT)
+    out, _ = run8(client, limits=lim)
+    assert out.reason == "note" and out.note == {"cause": "c"}
+
+
+def test_verdict_does_not_count_against_the_budget():
+    lim = LoopLimits(8, 90, 60000, 8000, max_tool_calls=1)
+    client = Seq(answer(tool_use("t1")), VERDICT)
+    out, _ = run8(client, limits=lim)
+    assert out.reason == "note" and out.tool_calls == 1
+
+
+def test_should_stop_between_tool_calls():
+    flag = {"n": 0}
+
+    def stop():
+        return "kill_switch" if flag["n"] >= 1 else None
+
+    def ex(name, args):
+        flag["n"] += 1
+        return ToolResult("ok", "ok", None, False)
+
+    client = Seq(answer(tool_use("t1"), tool_use("t2")))
+    out, calls = run8(client, execute=ex, should_stop=stop)
+    assert calls == ["probe"] and out.reason == "kill_switch"
+
+
+def test_should_stop_before_model_call():
+    client = Seq(NOTE)
+    out, _ = run8(client, should_stop=lambda: "deadline")
+    assert out.reason == "deadline" and client.bodies == []
+
+
+def test_invalid_verdict_repaired_once():
+    secret = "LOGLINE-secret"
+    bad = answer(tool_use("v1", "submit_verdict", {"cause": secret}))
+    client = Seq(bad, VERDICT)
+    out, _ = run8(client, validate=lambda raw: ["cause_category: not one of the allowed values"] if raw["cause"] == secret else [])
+    assert out.reason == "note" and out.repairs == 1 and out.note == {"cause": "c"}
+    r = client.bodies[1]["messages"][2]["content"][0]
+    assert r["is_error"] and r["content"] == "cause_category: not one of the allowed values" and secret not in r["content"]
+
+
+def test_invalid_verdict_twice():
+    client = Seq(answer(tool_use("v1", "submit_verdict", {"a": 1})), answer(tool_use("v2", "submit_verdict", {"a": 2})))
+    out, _ = run8(client, validate=lambda raw: ["bad"])
+    assert out.reason == "invalid_verdict" and out.note == {"a": 2} and out.repairs == 1
+
+
+def test_garbage_twice_ends_without_exception():
+    client = Seq(answer({"type": "text", "text": "x"}, stop="end_turn"), {"nope": 1}, {"nope": 2})
+    out, _ = run8(client)
+    assert out.reason == "malformed_response" and out.note is None
+
+
+def test_model_mismatch():
+    client = Seq(dict(NOTE, model="claude-other"))
+    out, _ = run8(client)
+    assert out.reason == "model_mismatch"
+    out, _ = run8(Seq(dict(VERDICT, model="claude-sonnet-5-5")))
+    assert out.reason == "note"
+
+
+def test_refusal_category_recorded():
+    client = Seq(dict(answer({"type": "text", "text": "x"}, stop="refusal"), stop_details={"category": "cyber"}))
+    out, _ = run8(client)
+    assert out.reason == "stop:refusal" and out.refusal_category == "cyber"
+
+
+def test_prompt_cache_flag_in_body():
+    c1, c2 = Seq(VERDICT), Seq(VERDICT)
+    run8(c1, prompt_cache=True)
+    run8(c2, prompt_cache=False)
+    assert c1.bodies[0]["cache_control"] == {"type": "ephemeral"} and "cache_control" not in c2.bodies[0]
+
+
+def test_rejected_calls_counted():
+    client = Seq(answer(tool_use("t1")), VERDICT)
+    out, _ = run8(client, execute=lambda n, a: ToolResult("bad", "bad", None, True))
+    assert out.rejected_calls == 1 and out.reason == "note" and out.tool_calls == 1
+
+
+def test_nudge_when_one_tool_call_is_left():
+    lim = LoopLimits(8, 90, 60000, 8000, max_tool_calls=2)
+    client = Seq(answer(tool_use("t1")), VERDICT)
+    run8(client, limits=lim)
+    assert client.bodies[1]["messages"][2]["content"][-1] == {"type": "text", "text": NUDGE}

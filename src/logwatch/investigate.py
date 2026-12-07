@@ -38,7 +38,7 @@ from .report import NOTE_WARNING, SUSPICIOUS_RULE, _code, _plain
 from .rules import RuleSet
 from .state import Investigation, State
 from .readlog import Window, windows as readlog_windows
-from .tools import CLUSTER_ID, REGISTRY, Outbound, ToolContext, open_alert_keys
+from .tools import CLUSTER_ID, REGISTRY, Outbound, ToolContext, ToolResult, open_alert_keys
 
 if TYPE_CHECKING:
     from .services import ServiceProbe
@@ -224,12 +224,11 @@ def run_investigation(
         calls: list[dict] = []
         seen: list[tuple[str, str]] = []
 
-        def execute(name: str, args: Any) -> tuple[str, bool]:
+        def execute(name: str, args: Any) -> ToolResult:
             res = REGISTRY.call(ctx, name, args)
-            text, plain, is_error = res.text, res.plain, res.is_error
-            seen.append((text, plain))
-            calls.append({"call": len(seen), "name": name, "input": args, "is_error": is_error})
-            return f"call {len(seen)}\n{text}", is_error
+            seen.append((res.text, res.plain))
+            calls.append({"call": len(seen), "name": name, "input": args, "is_error": res.is_error})
+            return ToolResult(f"call {len(seen)}\n{res.text}", res.plain, res.data, res.is_error)
 
         first = _first_message(config, inv, outbound, question)
         loop = run_tool_loop(
@@ -240,7 +239,8 @@ def run_investigation(
             tools=REGISTRY.definitions(),
             first_message=first,
             execute=execute,
-            limits=LoopLimits(ic.max_turns, ic.max_seconds, ic.max_input_tokens, ic.max_output_tokens),
+            limits=LoopLimits(ic.max_turns, ic.max_seconds, ic.max_input_tokens, ic.max_output_tokens, ic.max_tool_calls),
+            note_tool="submit_note",
             on_usage=lambda usage: state.add_usage(now, "investigate", ic.model, usage, ref),
             clock=deps.clock,
         )
