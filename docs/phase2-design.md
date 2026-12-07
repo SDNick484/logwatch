@@ -1,6 +1,6 @@
 # Logwatch Phase 2: the investigator as a persistent, governed agent
 
-Status: Approved 2026-12-06; implemented on claude/phase2-agent. Date: 2026-12-06.
+Status: Approved 2026-12-06; implemented in Phase 2. Date: 2026-12-06.
 Baseline: `log_watcher_design.md` ("Phase 2: investigator agent", "Controls") and the investigator already
 merged in #11 and #12 (see `README.md` in this directory). This document is a delta against that code.
 
@@ -131,7 +131,9 @@ investigation section. This only changes behavior when the investigator is enabl
 Alerts today are keyed by string and deleted when they clear, so there is nothing to hand to
 `get_alert(id)` or `logwatch investigate --alert`. A new `alert_log` table gets one row per alert event
 (integer id, kind, source, key, severity, title, message, opened, cleared). `open_alert` and `clear_alert`
-write it for Tier 1 alerts. The two high events that notify without opening an alert get a row as well, with
+write it for Tier 1 alerts. Every write to it is best effort: a database error is one stderr line and the
+alert has no id, and the notification is always queued first, so the alert log can never cost a Phase 1
+alert. The two high events that notify without opening an alert get a row as well, with
 `opened` equal to `cleared`: an OOM kill (kind `oom_kill`) and a high rule finding (kind `finding`). Tier 2
 clusters get no alert id; they are named by cluster id as today (`--cluster`). Every trigger that has an
 alert id carries it on its investigation row and in the first message. It is written whether or not the investigator is enabled: it is an internal audit record,
@@ -144,6 +146,42 @@ States: `queued`, `running`, `done`, `failed`, `skipped`, each with a `reason`. 
 was written; its `outcome` says what kind: `complete`, `budget_exhausted`, `kill_switch`, or `fallback`.
 `failed` means no report: `timeout` (killed at the deadline), `worker_exit:<code>`, `interrupted`, or
 `error:<type>`.
+
+The full vocabulary:
+
+| Status | Reason or outcome | Set by | Meaning |
+|---|---|---|---|
+| `queued` | (none) | intake | Waiting for the supervisor or the CLI to claim it. |
+| `running` | (none) | claim | A worker holds it with a run token. |
+| `done` | outcome `complete` | worker | A validated verdict and a report. |
+| `done` | outcome `budget_exhausted`; reason `tool_budget`, `max_turns`, `max_seconds`, `input_cap`, `output_cap`, or `deadline` | worker | A per-run budget ended it; partial report. |
+| `done` | outcome `kill_switch`; reason `kill_switch` | worker | The kill file was set during the run; partial report, no message. |
+| `done` | outcome `fallback`; reason `invalid_verdict`, `malformed_response`, `model_mismatch`, `end_turn`, `stop:<stop_reason>` (for example `stop:refusal`), or `error:<type>` from the model call | worker | No usable verdict; fallback report. |
+| `failed` | `timeout` | supervisor or CLI | Stopped at its deadline plus `worker_grace_s`. |
+| `failed` | `kill_switch` | supervisor | Still running `worker_grace_s` after the kill file was set; terminated. |
+| `failed` | `worker_exit:<code>` | supervisor | Its own worker exited without finishing the row. |
+| `failed` | `interrupted` | supervisor, recovery, shutdown, or CLI | The worker is gone (crash, service stop, Ctrl-C) or its pid is no longer that worker. |
+| `failed` | `error:spawn` | supervisor | The worker could not be started. |
+| `failed` | `error:disabled`, `error:no-key`, `error:question`, `error:report_write`, `error:<type>` | worker | Setup failed, the key is unset, the question was too long, the report could not be written, or an unexpected error. |
+| `skipped` | `kill_switch` | intake | The kill file existed when it was requested. |
+| `skipped` | `suspicious` | intake | A cluster whose text addresses an AI reader; never sent to a model. |
+| `skipped` | `budget` | intake, or at claim time | The token or dollar caps leave no room for one more run. |
+| `skipped` | `max_per_day` | intake, or at claim time | `max_per_day` runs already started in 24 hours. |
+| `skipped` | `coalesced:<id>` | intake | Joined row `<id>` for the same source inside `coalesce_s`. |
+| `skipped` | `cooldown` | intake | The same signature ran inside `cooldown_s`. |
+| `skipped` | `stale` | supervisor | Queued for more than 30 minutes. |
+| `skipped` | `busy` | CLI | A request with `--question` found another run in progress at claim time. |
+
+`fenced`, `superseded`, and `terminated` are never row reasons: they describe a worker whose row was taken
+away or that was stopped, and appear only in its transcript (`loop_reason`, `superseded`, `terminated`). The
+row keeps the reason its new owner wrote.
+
+The retry rule is the same on every path (the supervisor's own child dying, another process's worker found
+dead, recovery at start, and service stop): an interrupted or crashed run (`interrupted` or
+`worker_exit:<code>`) is requeued once, as a `retry` row with `retry_of` set, unless it is a hand-run CLI
+request (owner `cli`, which may carry an unstored question). A retry is never retried. `timeout` and
+`kill_switch` are deliberate stops and are not retried. `logwatch once investigate` claims as owner
+`service`, so its rows follow the same rule.
 
 Existing rows migrate on open: `pending` → `queued`; `done` → `done`/`complete`; `skipped:<why>` →
 `skipped` with that reason; `no_note:<why>` → `failed` with that reason. New columns are added with
@@ -165,7 +203,7 @@ against pid reuse) before it signals it, and treats a dead or mismatched pid as 
 Same uid, so no privilege is needed.
 
 1. If a child is running: reap it if it has exited (a row still `running` after exit becomes
-   `failed: worker_exit:<code>`); if the deadline (`max_seconds + worker_grace_s`) has passed or the kill
+   `failed: worker_exit:<code>` and is requeued once under the retry rule); if the deadline (`max_seconds + worker_grace_s`) has passed or the kill
    switch is set and the worker has not stopped within `worker_grace_s`, send SIGTERM, then SIGKILL on the
    next pass, and mark `failed: timeout` (or `done`/`kill_switch` if the worker already wrote its partial
    report).
@@ -178,6 +216,11 @@ scrubbed environment holds only `PATH`, `LANG`, and the investigator's key varia
 receives the Home Assistant or Cloudflare tokens.
 
 On SIGTERM the service terminates its child first, so an OpenRC stop leaves no orphan in the normal case.
+
+A worker that receives SIGTERM while its run is in progress writes its transcript so far (requests,
+replies, tool results, and usage), marked `terminated`, and exits 143 without touching its row: whoever
+sent the signal fails it with its own reason and records the transcript path. From its finish onward the
+worker ignores SIGTERM until it exits, so a closing run is never cut short.
 
 ### Worker
 
@@ -209,6 +252,8 @@ Two controls, both outside the model's reach:
 - `investigator.kill_file` (default `<state_dir>/investigator.stop`). Checked by intake, by the supervisor
   each pass, and by the worker at every boundary. `touch` it to stop investigations within one tool call;
   remove it to resume, with no restart. Triggers while it exists are recorded as `skipped: kill_switch`.
+  Rows already queued stay queued while it exists; once it is removed they run if they are under 30
+  minutes old and otherwise become `skipped: stale`.
 
 Neither touches Tier 1, collection, the digest, or the outbox: those code paths do not read either control.
 
@@ -228,7 +273,10 @@ under `daily_usd`. Worst case is the per-run input cap priced as cache writes (t
 rate) plus the per-run output cap at the output rate: about $0.23 with the defaults, so at least four runs
 fit in $1.00. A run never starts that
 could break the cap. When the cap blocks a trigger, the row is `skipped: budget`, and one Home Assistant
-message says so; it is not repeated until spend has dropped back under the cap.
+message says so; it is not repeated until spend has dropped back under the cap. The cap is checked again
+when a queued row would be claimed: if it no longer fits, the row becomes `skipped: budget` (or
+`skipped: max_per_day`). That check sends no message; the budget notice comes from intake on the next
+trigger.
 
 Hitting a per-run budget mid-run is not an error: the loop sends the existing "submit now" nudge when one
 tool call or one reply's worth of tokens is left, and if no verdict arrives, the worker writes a partial
@@ -431,7 +479,8 @@ classification for the same incident.
   verdict and any mismatch.
 - `logwatch investigate-worker <config> <id> <run_token>`: internal, started by the supervisor or the CLI.
   Reads an optional owner question from stdin (the supervisor passes none).
-- `logwatch once investigate <config>` keeps working: it runs one supervisor pass to completion.
+- `logwatch once investigate <config>` keeps working: it runs supervisor passes until the queue is empty,
+  claiming as owner `service`.
 
 ## Config additions (all under `investigator:`, all optional)
 
@@ -491,9 +540,20 @@ Where the build departed from or tightened this document:
   never carry their raw arguments, and partial reports render grep as a length and strip links from
   arguments.
 - `memory_row` takes `flagged`: any flagged run, including a partial outcome, writes no memory row.
-- CLI-owned rows are never requeued after an interruption, because their question is never stored.
-  Service-owned rows get one retry, both at recovery and when the supervisor finds a dead worker. A normal
-  service stop fails the running row as interrupted and requeues it once.
+- One retry rule on every path (see "Queue and lifecycle"): an interrupted or crashed run is requeued
+  once unless it is a hand-run CLI request (owner `cli`), because that request's question is never stored.
+  This covers recovery, a dead worker found by the supervisor, the supervisor's own child exiting without
+  finishing (`worker_exit:<code>`), and a normal service stop. `logwatch once investigate` claims as owner
+  `service`.
+- A worker stopped by SIGTERM writes its transcript, marked `terminated`, and leaves the row to whoever
+  stopped it; the supervisor and the CLI record the transcript path when they fail the row.
+- Every `alert_log` write is best effort, and the high finding and OOM paths queue the notification before
+  writing it, so the alert log can never cost a Phase 1 alert.
+- The service never builds a model client for the investigator; only the worker reads the key and calls
+  the model. A worker without a key fails its row `error:no-key`.
+- Every error reason has the `error:` prefix (`error:disabled`, `error:no-key`, and so on).
+- `access_events` keeps a country column, but the collector never fills it, so the `access_log_events`
+  description does not mention it.
 - Worker identity for signalling compares the realpath of the config path and the run token from
   `/proc/<pid>/cmdline`.
 - The CLI runs the worker as a child and enforces the deadline itself, so a drip-fed response never times
@@ -516,6 +576,14 @@ Where the build departed from or tightened this document:
   window.
 - Costs are estimates from configured prices, and the hard cap is on the estimate. The Console spend limit
   on the separate key is the backstop.
+- `logwatch investigate --question` records its request and then claims it. In the short window between
+  the two, the service can claim the row first and run it without the question (the question is never
+  stored, so the service cannot have it). The CLI then says another investigation is running and exits 2,
+  while the service's run of that row goes ahead. Accepted: the window is one database round trip, and the
+  run is otherwise the same.
+- The supervisor sends SIGKILL one pass after SIGTERM. The service passes every 5 seconds, but
+  `logwatch once investigate` passes every 0.2 seconds, so a worker it stops has that long to write its
+  terminated transcript; a slow disk can lose it (the row is still failed correctly).
 
 ## What this teaches
 

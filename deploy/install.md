@@ -191,40 +191,49 @@ pieces of evidence, and next steps for you.
   you get a plain report of what was gathered). Alerts for the same source inside `coalesce_s` join one
   investigation, and the same signature is investigated at most once per `cooldown_s`. A request that
   waits longer than 30 minutes is skipped as stale. Every decision, including each skip and its reason,
-  is a row you can list.
+  is a row you can list. The full list of statuses and reasons is in `docs/phase2-design.md`, "Queue and
+  lifecycle".
 - **Supervised worker.** One investigation at a time (`max_parallel` accepts only 1). The supervisor
-  enforces `max_seconds` plus `worker_grace_s`, and a worker that dies or hangs is failed in the database;
-  a service-owned run gets one retry. The service loop never waits on a model call, so Tier 1 checks are
-  not delayed.
+  enforces `max_seconds` plus `worker_grace_s`, and a worker that dies or hangs is failed in the database.
+  An interrupted or crashed run is requeued once, unless it was started by hand with `logwatch investigate`
+  (its question is never stored, so it could not be repeated); a retry that fails again stays failed. A
+  worker stopped with SIGTERM (deadline, kill switch, service stop) still writes its transcript, marked
+  `terminated`. The service loop never waits on a model call, so Tier 1 checks are not delayed.
 - **Budgets.** Hard caps per investigation (`max_tool_calls`, `max_turns`, `max_seconds`,
   `max_input_tokens`, `max_output_tokens`) and per rolling 24 hours (`max_per_day`, `daily_input_tokens`,
   `daily_output_tokens`, `daily_usd`). Dollar figures are estimates from the configured prices; the
-  Console spend limit on the separate key is the real backstop. Each digest has a usage line.
+  Console spend limit on the separate key is the real backstop. Each digest has a usage line. A new
+  request that does not fit is recorded as `skipped`, reason `budget`, and one low-priority message says
+  so. Rows already queued are checked again when the supervisor would claim them: if the cap is reached by
+  then they become `skipped` with reason `budget` (or `max_per_day`), and the budget message is sent by
+  intake on the next trigger, not at claim time.
 - **Kill switch.** A file, `<state_dir>/investigator.stop`. See "Stop investigations now".
-- **Memory.** After a run, one row of enum values only is kept per source and day: cause category,
-  confidence, alert kind, severity, and outcome. No model text and no log text is ever stored as memory,
+- **Memory.** After a run, one row of enum values only is kept: day, source, alert kind, cause category,
+  confidence, and outcome. No model text and no log text is ever stored as memory,
   and a run whose log text addressed the reader (flagged) writes no memory row. The model can read these
   rows back to see what earlier runs concluded, as categories only.
 - **Reports and transcripts.** The report is a Markdown file at
   `<report_dir>/investigations/<date>-inv-<id>.md` (by default
   `/var/lib/logwatch/reports/investigations/`). The full transcript (every request, reply, tool call,
-  result, and the outcome, never the key) is `<state_dir>/audit/investigations/inv-<id>.json`. Neither
-  directory is pruned automatically.
+  result, and the outcome, never the key) is `<state_dir>/audit/investigations/inv-<id>.json`. A run
+  stopped from outside leaves a transcript of what it had so far, marked `terminated`. Neither directory
+  is pruned automatically.
 - **Notification.** One low-priority Home Assistant message per finished investigation (none when the
   kill switch ended it), titled `Investigation: <alert title>`, with the outcome, cause category,
   confidence, a short cause, and the report path. Skips and failures are recorded in the database; list
   them with `investigations list`.
 
 **What the model can do.** Fixed tools, all read-only, with identifiers as arguments and never a path,
-pattern, URL, or command: `list_sources`, `read_log` (a declared log file by source name and index, with an
-optional time range and a substring filter), `service_status`, `restart_history`, `recent_findings`,
+pattern, URL, or command: `list_sources`, `read_log` (a declared log file by source name and file name, both
+as `list_sources` gives them, with an optional time range and a substring filter or a short, bounded
+regular expression), `service_status`, `restart_history`, `recent_findings`,
 `get_alert`, `recent_alerts`, `access_log_events`, `cluster_context`, `cluster_history`,
 `prior_investigations`, and `submit_verdict`. It has no shell and nothing that changes anything; nothing
 it writes is executed, and links are removed from the report. A refusal ends the run with a fallback
 report; there is no second model.
 
-**What is sent.** The alert or finding, the list of source names with each log's index and file base name,
-and the result of each tool call. Everything passes through the same redaction as the logs, a second
+**What is sent.** The alert or finding (with its alert id when it has one) and the result of each tool
+call. The source names and each log's file name reach the model only through `list_sources`. Everything passes through the same redaction as the logs, a second
 secret scan, and address stand-ins: each distinct IP address becomes `<ip-1>`, `<ip-2>`, and so on within
 one investigation, so the model can see "all from one address" without seeing it. `read_log` filters match
 the text the model sees, so ask it to grep for `<ip-1>`, never for a real address.
@@ -236,10 +245,12 @@ can do is a misleading report and wasted tokens. Each quote must appear in the t
 dropped, and a flagged run carries a warning and low confidence. An attacker who can cause high findings can
 cause investigations; the cooldown, `max_per_day`, and the dollar cap bound how often.
 
-**Cost.** With the defaults (2 USD per million input tokens and 10 USD per million output tokens), one
-investigation is capped at 60,000 input tokens (0.12 USD) and 8,000 output tokens (0.08 USD), so 0.20 USD.
-`max_per_day: 5` bounds that to 1.00 USD, which is also the default `daily_usd`. Cache reads and writes are
-priced separately (`price_cache_write_per_mtok`, `price_cache_read_per_mtok`).
+**Cost.** With the defaults, one investigation is capped at 60,000 input tokens and 8,000 output tokens.
+The daily cap counts the worst case: every input token priced as a cache write (2.50 USD per million, the
+most expensive input rate), so 0.15 USD, plus 0.08 USD of output at 10 USD per million, so 0.23 USD per run.
+A run is claimed only when that worst case still fits under `daily_usd` (1.00 USD by default), so at least
+four runs fit in a day; most runs cost far less, and `max_per_day: 5` caps the count. Cache reads are
+priced separately (`price_cache_read_per_mtok`).
 
 ### Enable the investigator (root)
 
@@ -314,9 +325,13 @@ touch /var/lib/logwatch/investigator.stop     # as root or as logwatch; use your
 ```
 
 It takes effect at the next tool call of any running investigation, which ends as `done` with outcome
-`kill_switch`, and no new investigation starts (each is recorded as `skipped`, reason `kill_switch`). It
-fails closed: if logwatch cannot read the file's status, it counts as set. Tier 1 alerts, collection, and
-the digest keep running.
+`kill_switch` (a worker that has not stopped within `worker_grace_s` is terminated and its row is `failed`,
+reason `kill_switch`). No new investigation starts: each new request is recorded as `skipped`, reason
+`kill_switch`. It fails closed: if logwatch cannot read the file's status, it counts as set. Tier 1 alerts,
+collection, and the digest keep running.
+
+Rows that were already queued stay `queued` while the file exists. When you remove it, those under 30
+minutes old run in order; older ones become `skipped`, reason `stale`.
 
 To resume, remove the file. No restart is needed:
 
@@ -338,6 +353,10 @@ Go as far down this list as you need, in order.
 The investigation tables created in the database stay after a rollback. They are harmless: nothing reads
 them while the investigator is off, and a later enable picks the history back up.
 
+Before you enable it again later, remove the kill file if step 1 left it in place
+(`rm /var/lib/logwatch/investigator.stop`). Otherwise every new request is recorded as `skipped`, reason
+`kill_switch`, and nothing runs.
+
 ### Investigating by hand
 
 To ask for a look when nothing alerted (a medium finding that looks odd, a service that feels slow, a
@@ -355,12 +374,13 @@ run_as_logwatch investigations list /etc/logwatch/config.yaml            # last 
 run_as_logwatch investigations show /etc/logwatch/config.yaml 17
 ```
 
-Give exactly one of `--alert` (an id from the alert log or a notification), `--source` (a source name
-from the config), and `--cluster` (an id from a digest, kept for 30 days). `--question` is optional, at
+Give exactly one of `--alert` (an alert id: the `Alert: #N` line of `investigations show` for an
+investigation of that alert, or the id in the alert log; notifications do not carry it), `--source` (a source
+name from the config), and `--cluster` (an id from a digest, kept for 30 days). `--question` is optional, at
 most 500 characters. The helper flattens its arguments into one `su` command line, so wrap a question in
 single quotes inside the double quotes, as above, and leave single quotes out of it. The question is
 redacted and goes to the model outside the log data, labelled as yours. It is never stored, so a run with
-a question is never retried.
+a question, like any request run by hand, is never retried.
 
 - **It counts against the caps.** The cooldown does not apply, since you asked, but `max_per_day` and the
   daily caps do. When a cap is reached it prints which, records the row as `skipped`, and exits 1.
@@ -384,8 +404,12 @@ run_as_logwatch eval /etc/logwatch/config.yaml --live --runs 3 --max-usd 0.50
 ```
 
 `--live` and `--max-usd` are required. The eval stops at its own dollar cap, prints a scorecard, and spends
-real money from the investigator key. `--only NAME` runs one fixture directory. The helper in step 5 runs
-from the current directory, so the default `--fixtures fixtures` resolves in the checkout.
+real money from the investigator key. When `llm.enabled` is true and the Tier 2 key variable is set, it also
+calls the Tier 2 model once per fixture for the side-by-side, which spends from that key and counts against
+the same `--max-usd`. Its prices are `--tier2-price-in` and `--tier2-price-out`, in USD per million tokens
+(defaults 0.10 and 0.50, Claude Haiku 5.5); set them to your Tier 2 model's rates. `--only NAME` runs one
+fixture directory. The helper in step 5 runs from the current directory, so the default `--fixtures
+fixtures` resolves in the checkout.
 
 ### Verify on the box (owner runs)
 
@@ -455,14 +479,18 @@ adjust paths if your `state_dir` and `report_dir` differ. These steps cost a few
    su logwatch -s /bin/sh -c 'head -c 2000 /var/lib/logwatch/audit/investigations/inv-1.json'
    ```
 
-8. **root.** Confirm the API key appears in no report or transcript. This prints only counts, never the
-   key; every count must be 0:
+8. **root.** Confirm the API key appears in no report or transcript. The key goes to `grep` on its standard
+   input, never on a command line (where `ps` could show it), and only counts are printed:
 
    ```sh
    ( . /etc/conf.d/logwatch
      [ -n "$LOGWATCH_INVESTIGATOR_API_KEY" ] || { echo "key unset"; exit 1; }
-     for f in /var/lib/logwatch/reports/investigations/* /var/lib/logwatch/audit/investigations/*; do
-       [ -f "$f" ] && grep -c -F -e "$LOGWATCH_INVESTIGATOR_API_KEY" "$f"
+     set -- /var/lib/logwatch/reports/investigations/* /var/lib/logwatch/audit/investigations/*
+     n=0
+     for f in "$@"; do [ -f "$f" ] && n=$((n + 1)); done
+     [ "$n" -gt 0 ] || { echo "no report or transcript files: run step 5 first"; exit 1; }
+     for f in "$@"; do
+       [ -f "$f" ] && printf '%s\n' "$LOGWATCH_INVESTIGATOR_API_KEY" | grep -c -F -f - "$f"
      done | sort | uniq -c )
    # expect only: "<N> 0"
    ```
