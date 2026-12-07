@@ -195,3 +195,11 @@ def test_unknown_kind_writes_no_row(tmp_path):
     config, state = setup(tmp_path)
     odd = replace(t1(), kind="bogus")
     assert trigger(config, state, odd, NOW).id is None and rows(state) == []
+
+
+def test_row_payload_carries_alert_kind_without_mutating_the_trigger(tmp_path):
+    config, state = setup(tmp_path)
+    t = t1(kind="oom_kill")
+    r = trigger(config, state, t, NOW)
+    assert state.get_investigation(r.id).payload["alert_kind"] == "oom_kill"
+    assert "alert_kind" not in t.payload

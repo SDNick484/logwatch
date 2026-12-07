@@ -93,7 +93,7 @@ def _decide(config: Config, state: State, t: Trigger, now: datetime) -> TriggerR
         return TriggerResult(None, "ignored", "policy")
 
     def record(status: str, reason: str = "") -> TriggerResult:
-        id_ = state.add_investigation(t.signature, t.kind, t.source, t.title, t.payload, now, status=status,
+        id_ = state.add_investigation(t.signature, t.kind, t.source, t.title, {**t.payload, "alert_kind": t.alert_kind}, now, status=status,
                                       reason=reason, alert_id=t.alert_id, retry_of=t.retry_of)
         return TriggerResult(id_, status, reason)
 

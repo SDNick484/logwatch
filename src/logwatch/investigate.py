@@ -36,6 +36,7 @@ from .llm import LoopLimits, ToolClient, run_tool_loop
 from .notify import MAX_MESSAGE_CHARS, enqueue
 from .report import NOTE_WARNING, SUSPICIOUS_RULE, _code, _plain
 from .rules import RuleSet
+from .verdict import LABEL, LINK_REMOVED, _LINK, _no_links  # noqa: F401 - shared with the verdict module
 from .state import Investigation, State
 from .readlog import Window, windows as readlog_windows
 from .tools import CLUSTER_ID, REGISTRY, Outbound, ToolContext, ToolResult, open_alert_keys
@@ -47,10 +48,7 @@ STALE_AFTER = timedelta(minutes=30)
 QUEUED_KINDS = ("tier1", "finding", "cluster")  # queued by intake, run by the loop after flush
 WARNING = NOTE_WARNING
 NO_EVIDENCE = "no verified evidence"
-LABEL = "Written by a model from redacted log excerpts; check before acting."
-LINK_REMOVED = "<link removed>"
 MAX_CAUSE, MAX_QUOTE, MAX_NEXT, MAX_EVIDENCE = 300, 160, 200, 3
-_LINK = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S*|\bwww\.\S+")
 
 SYSTEM_PROMPT = """You investigate one alert from a read-only log watcher and write a short root-cause note for the person who received the alert.
 
@@ -95,10 +93,6 @@ def enabled(config: Config) -> bool:
 
 
 # -- the note -------------------------------------------------------------------------
-
-def _no_links(text: str) -> str:
-    return _LINK.sub(LINK_REMOVED, text)
-
 
 def _norm(text: str) -> str:
     return " ".join(text.split())
