@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS cluster_history (cluster_id TEXT NOT NULL, day TEXT N
     PRIMARY KEY (cluster_id, day));
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, purpose TEXT NOT NULL,
     model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
-    cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, audit TEXT NOT NULL);
+    cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, audit TEXT NOT NULL,
+    cost_usd REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS usage_idx ON usage (purpose, ts);
 CREATE TABLE IF NOT EXISTS alert_log (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
     source TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL,
@@ -114,7 +115,7 @@ class HistoryRow:
     suspicious: bool | None
 
 
-_SCHEMA_VERSION = 1  # PRAGMA user_version once the queue columns exist
+_SCHEMA_VERSION = 2  # PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd
 _INV_COLS = (
     "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
     "deadline, alert_id, retry_of, verdict, report_path, transcript_path, input_tokens, output_tokens, cost_usd, note"
@@ -358,7 +359,8 @@ class State:
             return
         self._db.execute("BEGIN IMMEDIATE")
         try:
-            if self._db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+            ver = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if ver < 1:
                 have = {r[1] for r in self._db.execute("PRAGMA table_info(investigations)")}
                 for name, decl in _INV_ADDED:
                     if name not in have:
@@ -372,6 +374,10 @@ class State:
                     "UPDATE investigations SET reason=substr(status, 9), status='failed' WHERE status LIKE 'no_note:%'"
                 )
                 self._db.execute("CREATE INDEX IF NOT EXISTS investigations_status ON investigations (status, requested)")
+            if ver < 2:
+                if "cost_usd" not in {r[1] for r in self._db.execute("PRAGMA table_info(usage)")}:
+                    self._db.execute("ALTER TABLE usage ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0")
+            if ver < _SCHEMA_VERSION:
                 self._db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             self._db.execute("COMMIT")
         except BaseException:
@@ -580,17 +586,25 @@ class State:
         self._db.execute("DELETE FROM cluster_history WHERE day<?", (before_day,))
 
     # token usage, one row per model call
-    def add_usage(self, now: datetime, purpose: str, model: str, usage: dict, audit: str) -> None:
+    def add_usage(
+        self, now: datetime, purpose: str, model: str, usage: dict, audit: str, *, cost_usd: float = 0.0,
+    ) -> None:
         def n(key: str) -> int:
             v = usage.get(key) if isinstance(usage, dict) else None
             return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
         self._db.execute(
-            "INSERT INTO usage (ts, purpose, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, audit) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO usage (ts, purpose, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, audit, cost_usd) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (now.timestamp(), purpose, model, n("input_tokens"), n("output_tokens"),
-             n("cache_read_input_tokens"), n("cache_creation_input_tokens"), audit),
+             n("cache_read_input_tokens"), n("cache_creation_input_tokens"), audit, float(cost_usd)),
         )
+
+    def spend_usd(self, purpose: str, since: datetime) -> float:
+        """Estimated dollars spent on a purpose since a time."""
+        return float(self._db.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM usage WHERE purpose=? AND ts>=?", (purpose, since.timestamp()),
+        ).fetchone()[0])
 
     def usage_totals(self, purpose: str, since: datetime) -> tuple[int, int]:
         """(input tokens including cache reads and writes, output tokens) since a time."""

@@ -1,0 +1,62 @@
+"""Governance controls: the kill switch, the cost estimate, and the hard daily budget.
+
+Intake, the worker, and the supervisor all decide through these functions, so there is one place to change.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from .config import Config, InvestigatorConfig
+from .state import State
+
+PURPOSE = "investigate"
+
+
+def kill_switch_set(config: Config) -> bool:
+    """True when the investigator must not run: block absent, disabled, or the kill file exists."""
+    ic = config.investigator
+    if ic is None or not ic.enabled:
+        return True
+    return bool(ic.kill_file) and Path(ic.kill_file).exists()
+
+
+def call_cost_usd(ic: InvestigatorConfig, usage: dict) -> float:
+    """Estimated dollars for one model call, from the prices in config."""
+    def n(key: str) -> int:
+        v = usage.get(key) if isinstance(usage, dict) else None
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+    return (
+        n("input_tokens") * ic.price_input_per_mtok
+        + n("cache_creation_input_tokens") * ic.price_cache_write_per_mtok
+        + n("cache_read_input_tokens") * ic.price_cache_read_per_mtok
+        + n("output_tokens") * ic.price_output_per_mtok
+    ) / 1_000_000
+
+
+def worst_case_run_usd(ic: InvestigatorConfig) -> float:
+    """The most one run can cost: the input cap priced as cache writes plus the output cap."""
+    return (ic.max_input_tokens * ic.price_cache_write_per_mtok + ic.max_output_tokens * ic.price_output_per_mtok) / 1_000_000
+
+
+def budget_reason(config: Config, state: State, now: datetime) -> str | None:
+    """Why no investigation may start now (a rolling 24 hour cap), or None."""
+    ic = config.investigator
+    if ic is None:
+        return None
+    day_ago = now - timedelta(hours=24)
+    tin, tout = state.usage_totals(PURPOSE, day_ago)
+    started = state.started_since(day_ago)
+    if tin >= ic.daily_input_tokens:
+        return f"the daily input token cap is reached ({tin} of {ic.daily_input_tokens} tokens in the last 24 hours)"
+    if tout >= ic.daily_output_tokens:
+        return f"the daily output token cap is reached ({tout} of {ic.daily_output_tokens} tokens in the last 24 hours)"
+    if started >= ic.max_per_day:
+        return f"max_per_day is reached ({started} of {ic.max_per_day} investigations started in the last 24 hours)"
+    spent = state.spend_usd(PURPOSE, day_ago)
+    worst = worst_case_run_usd(ic)
+    if spent + worst > ic.daily_usd + 1e-9:
+        return (f"daily_usd would be exceeded (${spent:.2f} spent in the last 24 hours plus ${worst:.2f} "
+                f"worst case for one run is over ${ic.daily_usd:.2f})")
+    return None
