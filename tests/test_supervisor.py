@@ -539,3 +539,68 @@ def test_claim_owner(tmp_path, owner):
     inv = h.queue()
     h.supervisor(owner=owner).tick()
     assert h.row(inv).owner == owner
+
+
+# -- the retry rule: an interrupted or crashed run is requeued once unless it is a hand-run CLI request ----
+
+def _retries(h, inv):
+    return [r for r in h.state.list_investigations(NOW - timedelta(days=1)) if r.retry_of == inv]
+
+
+def test_own_child_death_requeues_a_service_row_once(tmp_path):
+    h = Harness(tmp_path)
+    inv = h.queue()
+    sup = h.supervisor()
+    sup.tick()
+    h.children[0].code = -9  # killed from outside (the OOM killer) before it finished its row
+    sup.tick()
+    assert (h.row(inv).status, h.row(inv).reason) == ("failed", "worker_exit:-9")
+    (retry,) = _retries(h, inv)
+    assert (h.row(retry.id).status, h.row(retry.id).kind) == ("running", "retry")  # the same pass started it
+    h.children[1].code = -9  # the retry dies too: it stays failed, and no third row appears
+    sup.tick()
+    assert (h.row(retry.id).status, h.row(retry.id).reason) == ("failed", "worker_exit:-9")
+    assert _retries(h, retry.id) == [] and h.state.queued() == []
+
+
+def test_own_child_death_never_requeues_a_cli_row(tmp_path):
+    h = Harness(tmp_path)
+    inv = h.queue()
+    sup = h.supervisor(owner="cli")
+    sup.tick()
+    h.children[0].code = 1
+    sup.tick()
+    assert (h.row(inv).status, h.row(inv).reason) == ("failed", "worker_exit:1") and _retries(h, inv) == []
+
+
+def test_own_child_that_finished_its_row_is_not_requeued(tmp_path):
+    h = Harness(tmp_path)
+    inv = h.queue()
+    sup = h.supervisor()
+    sup.tick()
+    assert h.state.finish(inv, h.row(inv).run_token, status="failed", reason="error:no-key", outcome="", now=h.clock())
+    h.children[0].code = 1
+    sup.tick()
+    assert h.row(inv).reason == "error:no-key" and _retries(h, inv) == []
+
+
+def test_once_investigate_claims_as_owner_service(tmp_path, monkeypatch):
+    import logwatch.supervisor as supervisor_mod
+
+    h = Harness(tmp_path)
+    inv = h.queue()
+    owners = []
+
+    def spawn(argv, env):  # a worker that finishes its row at once
+        proc = h.spawn(argv, env)
+        assert h.state.finish(int(argv[-2]), argv[-1], status="done", reason="", outcome="complete", now=h.clock())
+        proc.code = 0
+        return proc
+
+    def make(*args, **kw):
+        owners.append(kw.get("owner"))
+        return Supervisor(*args, **kw, spawn=spawn, cmdline=h.cmdline, signal_pid=h.signal_pid, utcnow=h.clock)
+
+    monkeypatch.setattr(supervisor_mod, "Supervisor", make)
+    assert supervisor_mod.run_queue(h.config, CONFIG_PATH, h.state, ENV, pause_s=0) == [inv]
+    assert owners == ["service"] and h.row(inv).owner == "service"

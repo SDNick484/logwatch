@@ -141,3 +141,25 @@ def test_budget_exhausted_midday_skips_the_next_trigger_with_one_notification(tm
                for i in range(2)]
     assert [(r.status, r.reason) for r in results] == [("skipped", "budget")] * 2
     assert [t for _, t, _, _ in state.outbox_pending()] == ["Investigator budget reached"]
+
+
+def test_a_failing_replay_closes_its_database(tmp_path):
+    import gc
+    import warnings
+
+    from logwatch.investigate import ManualError
+
+    case = tmp_path / "case"
+    shutil.copytree(FIXTURES / "investigate-restart-loop", case)
+    spec = json.loads((case / "investigator.json").read_text())
+    spec["enqueue"] = {"kind": "manual", "source": "no-such-source"}  # fails after the database is open
+    (case / "investigator.json").write_text(json.dumps(spec))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gc.collect()  # what earlier tests left behind is not this test's
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ManualError):
+            replay_investigation(case, RULES)
+        gc.collect()
+    assert [w for w in caught if issubclass(w.category, ResourceWarning)] == []

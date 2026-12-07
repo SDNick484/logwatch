@@ -150,7 +150,7 @@ def test_worker_env_needs_only_model_key(tmp_path):
     state = State(tmp_path / "state" / "logwatch.db")
     row = state.get_investigation(second)
     state.close()
-    assert (row.status, row.reason) == ("failed", "no-key")
+    assert (row.status, row.reason) == ("failed", "error:no-key")
 
 
 def test_worker_refuses_a_row_it_does_not_hold(tmp_path):

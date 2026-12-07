@@ -87,7 +87,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     i.add_argument("config")
     target = i.add_mutually_exclusive_group(required=True)
-    target.add_argument("--alert", metavar="ID", type=int, help="an alert id from the alert log or a notification")
+    target.add_argument("--alert", metavar="ID", type=int, help="an alert id: \"Alert: #N\" in `investigations show`, or the alert log")
     target.add_argument("--source", metavar="NAME", help="a source name from the config")
     target.add_argument("--cluster", metavar="ID", help="a cluster id from a digest, like c0123abcd")
     i.add_argument("--question", metavar="TEXT", help=f"what you want to know, at most {MAX_QUESTION} characters")

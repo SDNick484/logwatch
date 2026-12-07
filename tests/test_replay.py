@@ -130,4 +130,4 @@ def test_once_investigate_runs_the_pending_queue(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(notify.HomeAssistantNotifier, "send", lambda self, t, m, sev: True)
     assert main(["once", "investigate", str(cfg)]) == 0
     out = capsys.readouterr().out
-    assert "investigation: failed: no-key" in out and "1 queued investigations run" in out
+    assert "investigation: failed: error:no-key" in out and "1 queued investigations run" in out

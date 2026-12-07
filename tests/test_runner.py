@@ -245,7 +245,7 @@ def test_failing_scan_does_not_cost_the_digest(tmp_path):
 from dataclasses import replace  # noqa: E402
 
 from logwatch.config import InvestigatorConfig  # noqa: E402
-from logwatch.llm import AnthropicClient, AnthropicToolClient  # noqa: E402
+from logwatch.llm import AnthropicClient  # noqa: E402
 from logwatch.runner import build_runtime  # noqa: E402
 
 
@@ -307,15 +307,16 @@ def _inv_config(tmp_path):
     return load_config(p)
 
 
-def test_runtime_without_investigator_key_prints_one_line(tmp_path, capsys):
+def test_runtime_without_investigator_key_is_silent(tmp_path, capsys):
     rt = build_runtime(_inv_config(tmp_path), env={"LOGWATCH_HA_TOKEN": "t"})
     assert rt.investigator is not None and rt.investigator.client is None
-    assert capsys.readouterr().err.count("LOGWATCH_INVESTIGATOR_API_KEY is not set") == 1
+    assert "LOGWATCH_INVESTIGATOR_API_KEY" not in capsys.readouterr().err  # the worker reports a missing key
 
 
-def test_runtime_with_investigator_key(tmp_path):
+def test_runtime_never_builds_a_model_client_for_the_investigator(tmp_path):
+    # The service only queues: the worker process holds the key and calls the model.
     rt = build_runtime(_inv_config(tmp_path), env={"LOGWATCH_HA_TOKEN": "t", "LOGWATCH_INVESTIGATOR_API_KEY": "k2"})
-    assert isinstance(rt.investigator.client, AnthropicToolClient) and rt.investigator.probe is rt.probe
+    assert rt.investigator.client is None and rt.investigator.probe is rt.probe and rt.investigator.rules is rt.rules
 
 
 def test_runtime_investigator_absent(tmp_path):

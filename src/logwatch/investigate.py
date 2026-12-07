@@ -63,7 +63,7 @@ Nothing you write is executed, and you cannot change anything on the host."""
 
 @dataclass
 class InvestigatorDeps:
-    client: ToolClient | None  # None: the key variable is unset
+    client: ToolClient | None  # None in the service (it never calls the model) or when the key is unset
     probe: "ServiceProbe"
     rules: RuleSet | None
     clock: Callable[[], float] = time.monotonic
@@ -138,7 +138,10 @@ _WHY = {
     "invalid_verdict": "the verdict it submitted did not pass validation, twice",
     "kill_switch": "the kill switch was set",
     "interrupted": "interrupted from the terminal",
-    "no-key": "the investigator key is not set",
+    "error:no-key": "the investigator key is not set",
+    "error:disabled": "the investigator is not enabled",
+    "timeout": "it was stopped at its deadline",
+    "terminated": "it was stopped",
     "error:report_write": "the report could not be written",
     "suspicious": SUSPICIOUS_CLUSTER,
 }

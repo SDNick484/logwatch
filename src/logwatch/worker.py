@@ -29,7 +29,7 @@ from typing import Any, Callable, Mapping, TextIO
 
 from .config import Config, ConfigError, load_config
 from .controls import PURPOSE, budget_reason, call_cost_usd, kill_switch_set, spend_reason
-from .investigate import MAX_QUESTION, SYSTEM_PROMPT, InvestigatorDeps, enabled, first_message, flags
+from .investigate import MAX_QUESTION, SYSTEM_PROMPT, InvestigatorDeps, first_message, flags
 from .llm import AnthropicToolClient, LoopLimits, LoopOutcome, run_tool_loop
 from .notify import enqueue
 from .rules import RuleSet
@@ -192,7 +192,7 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
     ic = config.investigator
     start = now()
     if ic is None or deps.client is None:
-        reason = "disabled" if ic is None else "no-key"
+        reason = "error:disabled" if ic is None else "error:no-key"
         _finish(state, inv, run_token, status="failed", reason=reason, outcome="", now=start)
         return RunResult("failed", reason, "", None, "", "", 0, 0, 0.0)
 
@@ -355,7 +355,7 @@ def claim(state: State, inv: Investigation, owner: str, max_seconds: int, now: d
 
 
 def next_queued(config: Config, state: State, now: datetime) -> Investigation | None:
-    """The oldest queued row that may start now. Shared by the supervisor and run_next_in_process.
+    """The oldest queued row that may start now (the supervisor's queue rule).
 
     On the way, queued rows older than 30 minutes become skipped/stale, and rows the budget no longer
     allows become skipped/budget or skipped/max_per_day (checked before claiming: a row is claimed only
@@ -371,27 +371,6 @@ def next_queued(config: Config, state: State, now: datetime) -> Investigation | 
             continue
         return inv
     return None
-
-
-def run_next_in_process(config: Config, state: State, deps: InvestigatorDeps | None, now: datetime,
-                        utcnow: Callable[[], datetime] | None = None) -> RunResult | None:
-    """Claim the oldest queued row (owner "service") and run it in this process.
-
-    The service and `logwatch once investigate` run workers as child processes through the supervisor;
-    this in-process path remains for tests of the conversation, with the same queue rules (next_queued).
-    Nothing is claimed while another row runs or while the kill switch is set.
-    """
-    if deps is None or not enabled(config) or kill_switch_set(config) or state.running():
-        return None
-    ic = config.investigator
-    assert ic is not None
-    inv = next_queued(config, state, now)
-    if inv is None:
-        return None
-    token = claim(state, inv, "service", ic.max_seconds, now)
-    if token is None:
-        return None
-    return execute(config, state, deps, inv.id, token, now=utcnow or (lambda: now))
 
 
 def main(argv: list[str], env: Mapping[str, str] = os.environ, stdin: TextIO | None = sys.stdin) -> int:

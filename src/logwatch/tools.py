@@ -430,7 +430,7 @@ def recent_alerts(ctx: ToolContext, args: dict) -> Any:
 
 @REGISTRY.register(
     "access_log_events",
-    "Cloudflare Access events (time, app, action, address, country) stored at collection time, at most 200. "
+    "Cloudflare Access events (time, app, action, address) stored at collection time, at most 200. "
     "since and until are ISO-8601 UTC; the range is clamped to 24 hours within the last 7 days.",
     {
         "since": {"type": "string", "description": "ISO-8601 start time, UTC"},

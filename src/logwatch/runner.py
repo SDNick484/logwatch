@@ -22,7 +22,7 @@ from .config import Config, ConfigError
 from .events import Event
 from .intake import cluster_trigger, finding_trigger, trigger
 from .investigate import InvestigatorDeps, enabled as investigator_enabled
-from .llm import AnthropicClient, AnthropicToolClient, Classification, LLMClient, classify
+from .llm import AnthropicClient, Classification, LLMClient, classify
 from .notify import HomeAssistantNotifier, Notifier, enqueue, flush
 from .parse import parse_line
 from .report import SUSPICIOUS_RULE, render_digest, summarize
@@ -129,7 +129,10 @@ def _investigate_clusters(
     config: Config, state: State, deps: InvestigatorDeps | None, clusters: list[Cluster],
     classifications: list[Classification] | None, now: datetime,
 ) -> None:
-    """High, non-benign clusters are triggered (queued, not run); suspicious ones are recorded as skipped."""
+    """Non-benign clusters are triggered (queued, not run); intake applies the clusters_min_severity floor.
+
+    Suspicious ones (flagged by the model or by the instruction-like-text rule) are recorded as skipped.
+    """
     if deps is None or not investigator_enabled(config) or not classifications:
         return
     by_id = {c.cluster_id: c for c in classifications}
@@ -232,14 +235,9 @@ def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtim
     rules = RuleSet.load(Path(config.rules_path))
     investigator: InvestigatorDeps | None = None
     if config.investigator is not None and config.investigator.enabled:
-        inv_key = env.get(config.investigator.api_key_env)
-        if not inv_key:
-            print(
-                f"logwatch: {config.investigator.api_key_env} is not set; high alerts will ship without investigation notes",
-                file=sys.stderr,
-            )
-        tool_client = AnthropicToolClient(config.investigator.base_url, inv_key) if inv_key else None
-        investigator = InvestigatorDeps(client=tool_client, probe=probe, rules=rules)
+        # The service only queues: the worker process reads the key and calls the model. The rules are for
+        # intake (flagging clusters whose text addresses an AI reader).
+        investigator = InvestigatorDeps(client=None, probe=probe, rules=rules)
     return Runtime(
         probe=probe,
         notifier=HomeAssistantNotifier(config.notify.base_url, token, config.notify.service),

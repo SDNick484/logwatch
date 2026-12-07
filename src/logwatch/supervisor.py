@@ -167,6 +167,8 @@ class Supervisor:
             self._child = None
             # A row the worker finished is not running any more, and fail() leaves it as it is.
             self._fail(c.inv_id, c.why or f"worker_exit:{code}", now)
+            if not c.why:
+                self._requeue(c.inv_id, now)  # it died on its own: one retry when the retry rule allows
             return
         if c.why:
             if not c.killed:  # still alive a pass after SIGTERM
@@ -284,14 +286,16 @@ class Supervisor:
                 self._sleep(RECOVER_POLL_S)
 
     def _requeue(self, inv_id: int, now: datetime) -> int | None:
-        """One retry for a service-owned row that was interrupted.
+        """The retry rule, the same on every path (own child died, another worker gone, recover, shutdown):
+        an interrupted or crashed run is requeued once unless it is a hand-run CLI request.
 
         Never for a retry (interrupted twice stays failed) and never for a CLI-owned row: the owner's question
-        is not stored, so a retry could not repeat what was asked.
+        is not stored, so a retry could not repeat what was asked. `logwatch once investigate` claims as owner
+        service, so its rows follow the service's rule.
         """
         row = self.state.get_investigation(inv_id)
-        if row is None or (row.status, row.reason) != ("failed", "interrupted"):
-            return None  # the worker finished it first
+        if row is None or row.status != "failed" or not (row.reason == "interrupted" or row.reason.startswith("worker_exit:")):
+            return None  # the worker finished it first, or it was stopped on purpose (timeout, kill switch)
         if row.kind == "retry" or row.retry_of is not None or row.owner == "cli":
             return None
         payload = {k: v for k, v in row.payload.items() if k not in ("alert_kind", "severity")}
@@ -334,12 +338,15 @@ def run_queue(config: Config, config_path: str, state: State, env: Mapping[str, 
               pause_s: float = 0.2) -> list[int]:
     """`logwatch once investigate`: supervisor passes until nothing is running or queued. Returns the rows started.
 
+    Rows are claimed as owner service: they carry no question, so an interrupted one is requeued once as the
+    service would.
+
     Unlike the service, this waits between passes. The overall cap is max_seconds + 2 * worker_grace_s per
     row present at the start; the supervisor's own deadline handling ends each run well before that.
     """
     ic = config.investigator
     assert ic is not None
-    sup = Supervisor(config, config_path, state, env, owner="cli")
+    sup = Supervisor(config, config_path, state, env, owner="service")  # the service's retry rule applies
     rows = len(state.queued()) + len(state.running())
     cap = time.monotonic() + max(1, rows) * (ic.max_seconds + 2 * ic.worker_grace_s)
     try:

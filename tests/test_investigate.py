@@ -1,4 +1,4 @@
-"""The investigator in the service: intake, the in-process bridge (worker.run_next_in_process), and the conversation.
+"""The investigator in the service: intake, an in-process run (run_next_in_process, a test helper), and the conversation.
 
 Shared helpers for test_worker.py and test_cli_investigate.py live here too.
 """
@@ -23,7 +23,9 @@ from logwatch.rules import RuleSet
 from logwatch.runner import collect_cycle, digest_cycle
 from logwatch.services import ScriptedProbe, tier1_cycle
 from logwatch.state import State
-from logwatch.worker import run_next_in_process
+from logwatch.controls import kill_switch_set
+from logwatch.investigate import enabled
+from logwatch.worker import claim, execute, next_queued
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES = RuleSet.load(ROOT / "rules" / "default.yaml")
@@ -116,6 +118,22 @@ def crash(config, state, now=NOW):
     return probe
 
 
+def run_next_in_process(config, state, d, now):
+    """Claim the oldest queued row (owner "service") and run it in this process, with the supervisor's queue rules.
+
+    The service runs workers as child processes; tests of the conversation use this instead.
+    """
+    if d is None or not enabled(config) or kill_switch_set(config) or state.running():
+        return None
+    inv = next_queued(config, state, now)
+    if inv is None:
+        return None
+    token = claim(state, inv, "service", config.investigator.max_seconds, now)
+    if token is None:
+        return None
+    return execute(config, state, d, inv.id, token, now=lambda: now)
+
+
 def run_next(config, state, client_or_deps, now=NOW):
     d = client_or_deps if isinstance(client_or_deps, InvestigatorDeps) else deps(client_or_deps)
     return run_next_in_process(config, state, d, now)
@@ -206,7 +224,7 @@ def test_missing_key_fails_the_run_with_why(tmp_path):
     config, state = setup(tmp_path)
     crash(config, state)
     result = run_next(config, state, deps(None))
-    assert (result.status, result.reason) == ("failed", "no-key")
+    assert (result.status, result.reason) == ("failed", "error:no-key")
     assert state.get_investigation(1).status == "failed" and state.queued() == []
 
 

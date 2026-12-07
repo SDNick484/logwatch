@@ -500,3 +500,9 @@ def test_access_events_redacted_before_storage(tmp_path):
     s.add_access_events([Event("cloudflare-access", "api", NOW, "x", {"app": app, "action": "denied"})], NOW)
     raw = s._db.execute("SELECT app FROM access_events").fetchone()[0]
     assert SECRETS["email"] not in raw and "abcDEF123ghiJKL456" not in raw and raw
+
+
+def test_access_log_events_description_does_not_promise_a_country():
+    # The collector never fills the country (always "-"): the model is not told to expect one.
+    (d,) = [d for d in REGISTRY.definitions() if d["name"] == "access_log_events"]
+    assert "country" not in d["description"] and "address" in d["description"]

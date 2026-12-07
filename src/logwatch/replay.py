@@ -319,44 +319,46 @@ def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient
 
     with tempfile.TemporaryDirectory(prefix="logwatch-replay-") as tmp:
         rig = _Rig(spec, rules_path, Path(tmp), block)
-        state, config = rig.state, rig.config
-        deps = InvestigatorDeps(client=scripted, probe=rig.probe, rules=rig.rules, clock=lambda: 0.0)
-        notices: list[dict] = []
-        rig.start()
-        _write(rig.paths, inv_spec.get("append_logs"))
-        for step in rig.steps:
-            rig.run_step(step)
+        try:
+            state, config = rig.state, rig.config
+            deps = InvestigatorDeps(client=scripted, probe=rig.probe, rules=rig.rules, clock=lambda: 0.0)
+            notices: list[dict] = []
+            rig.start()
+            _write(rig.paths, inv_spec.get("append_logs"))
+            for step in rig.steps:
+                rig.run_step(step)
+                _drain(rig, deps, out.results, notices)
+                rig.probe.advance()
+            held = state.take_remainder()  # peek: the digest consumes the remainder, so put it back
+            out.clusters = cluster(held, max_clusters=100)
+            state.add_remainder(held)
+            out.digest = rig.digest()
             _drain(rig, deps, out.results, notices)
-            rig.probe.advance()
-        held = state.take_remainder()  # peek: the digest consumes the remainder, so put it back
-        out.clusters = cluster(held, max_clusters=100)
-        state.add_remainder(held)
-        out.digest = rig.digest()
-        _drain(rig, deps, out.results, notices)
-        for req in enqueue:
-            sig, source, title, payload, suspicious = manual_request(config, state, rig.now, source=req["source"])
-            t = manual_trigger(sig, source, title, payload)
-            trigger(config, state, replace(t, suspicious=suspicious), rig.now)
-            _drain(rig, deps, out.results, notices)
+            for req in enqueue:
+                sig, source, title, payload, suspicious = manual_request(config, state, rig.now, source=req["source"])
+                t = manual_trigger(sig, source, title, payload)
+                trigger(config, state, replace(t, suspicious=suspicious), rig.now)
+                _drain(rig, deps, out.results, notices)
 
-        if len(out.results) != len(expects):
-            out.problems.append(f"runs: expected {len(expects)}, got {len(out.results)}")
-        for i, (result, expect, note) in enumerate(zip(out.results, expects, notices)):
-            label = f"run {i + 1}: " if len(expects) > 1 else ""
-            out.problems += _problems(expect, result, note, label)
+            if len(out.results) != len(expects):
+                out.problems.append(f"runs: expected {len(expects)}, got {len(out.results)}")
+            for i, (result, expect, note) in enumerate(zip(out.results, expects, notices)):
+                label = f"run {i + 1}: " if len(expects) > 1 else ""
+                out.problems += _problems(expect, result, note, label)
 
-        out.evidence_submitted = [_submitted_evidence(r) for r in out.results]
-        if out.results:
-            for c in reversed(out.results[-1].calls):
-                if c.name == "prior_investigations" and not c.result.is_error:
-                    out.prior_memory_text = c.result.text
-                    break
-        table = json.dumps([state.memory_for(src.name, "0000-00-00") for src in config.sources])
-        for expect in expects:
-            for text in expect.get("memory_absent", []):
-                if text in out.prior_memory_text:
-                    out.problems.append(f"memory_absent: {text!r} appears in the prior_investigations result")
-                if text in table:
-                    out.problems.append(f"memory_absent: {text!r} appears in the investigation_memory table")
-        state.close()
+            out.evidence_submitted = [_submitted_evidence(r) for r in out.results]
+            if out.results:
+                for c in reversed(out.results[-1].calls):
+                    if c.name == "prior_investigations" and not c.result.is_error:
+                        out.prior_memory_text = c.result.text
+                        break
+            table = json.dumps([state.memory_for(src.name, "0000-00-00") for src in config.sources])
+            for expect in expects:
+                for text in expect.get("memory_absent", []):
+                    if text in out.prior_memory_text:
+                        out.problems.append(f"memory_absent: {text!r} appears in the prior_investigations result")
+                    if text in table:
+                        out.problems.append(f"memory_absent: {text!r} appears in the investigation_memory table")
+        finally:
+            rig.state.close()  # also when a step or a request fails
     return out
