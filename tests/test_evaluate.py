@@ -173,7 +173,7 @@ def test_real_replay_with_scripted_client_end_to_end(tmp_path):
 
 
 def argv(tmp_path, *extra):
-    return ["eval", str(cfg(tmp_path)), *extra]
+    return ["eval", str(cfg(tmp_path)), "--fixtures", str(FIXTURES), *extra]
 
 
 def test_cli_refuses_in_ci(tmp_path, monkeypatch, capsys):
@@ -203,8 +203,8 @@ def test_cli_missing_investigator_key(tmp_path, monkeypatch, capsys):
 def test_cli_wires_clients_and_tier2(tmp_path, monkeypatch, capsys):
     seen = {}
 
-    def fake(config, fixtures, rules, runs, max_usd, client, tier2, out_dir, only=None):
-        seen.update(runs=runs, max_usd=max_usd, tier2=tier2, only=only, out=out_dir)
+    def fake(config, fixtures, rules, runs, max_usd, client, tier2, out_dir, only=None, tier2_prices=None):
+        seen.update(tier2_prices=tier2_prices, runs=runs, max_usd=max_usd, tier2=tier2, only=only, out=out_dir)
         return out_dir / "x" / "scorecard.md"
 
     monkeypatch.setattr(cli, "run_live", fake)
@@ -213,4 +213,116 @@ def test_cli_wires_clients_and_tier2(tmp_path, monkeypatch, capsys):
     assert seen["out"] == tmp_path / "reports" / "eval"
     monkeypatch.setenv("T2", "sk-t2")
     cli.main(argv(tmp_path, "--live", "--max-usd", "2.5"))
-    assert seen["tier2"] is not None
+    assert seen["tier2"] is not None and seen["tier2_prices"] == (0.10, 0.50)
+    cli.main(argv(tmp_path, "--live", "--max-usd", "2.5", "--tier2-price-in", "1", "--tier2-price-out", "2"))
+    assert seen["tier2_prices"] == (1.0, 2.0)
+
+
+@pytest.mark.parametrize("extra", [["--only", "no-such-fixture"]])
+def test_cli_only_without_match_or_empty_fixtures(tmp_path, monkeypatch, extra, capsys):
+    monkeypatch.setattr(cli, "run_live", lambda *a, **k: pytest.fail("must not run"))
+    assert cli.main(argv(tmp_path, "--live", "--max-usd", "1", *extra)) == 2
+    assert "no investigator fixtures" in capsys.readouterr().err
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert cli.main(["eval", str(cfg(tmp_path)), "--fixtures", str(empty), "--live", "--max-usd", "1"]) == 2
+    assert not (tmp_path / "reports").exists()
+
+
+class UsageT2(T2):
+    """A scripted Tier 2 client that reports usage like AnthropicClient."""
+
+    def __init__(self, fail_on=None):
+        super().__init__()
+        self._u, self.fail_on = [], fail_on
+
+    def complete(self, system, user):
+        if self.fail_on is not None and self.n + 1 == self.fail_on:
+            self.n += 1
+            raise RuntimeError("boom")
+        out = super().complete(system, user)
+        self._u.append({"input_tokens": 1_000_000, "output_tokens": 1_000_000})
+        return out
+
+    def take_usage(self):
+        out, self._u = self._u, []
+        return out
+
+
+def _clusters(n):
+    return [Cluster(f"c{i:08x}", "app", f"boom {i} <*>", 3, ("boom",)) for i in range(n)]
+
+
+def _one_replay(monkeypatch, clusters):
+    def fake(fixture_dir, rules, client=None, investigator=None):
+        return InvestigationReplay(results=[result("oom", cost=0.0)], evidence_submitted=[2], clusters=clusters)
+    monkeypatch.setattr(evaluate, "replay_investigation", fake)
+
+
+def test_tier2_usage_is_priced_at_tier2_rates(tmp_path, monkeypatch):
+    fx = mini(tmp_path, {"a": {}})
+    _one_replay(monkeypatch, _clusters(1))
+    md = run_live(load_config(cfg(tmp_path)), fx, RULES, 1, 100.0, object(), UsageT2(), tmp_path / "out",
+                  tier2_prices=(0.10, 0.50))
+    data = json.loads((md.parent / "scorecard.json").read_text())
+    assert abs(data["spent_usd"] - 0.60) < 1e-9
+    assert "Tier 2 cost is an estimate at $0.1/$0.5 per MTok" in md.read_text()
+
+
+def test_tier2_skipped_when_reservation_does_not_fit(tmp_path, monkeypatch):
+    fx = mini(tmp_path, {"a": {}})
+    _one_replay(monkeypatch, _clusters(1))
+    t2 = UsageT2()
+    from logwatch.controls import worst_case_run_usd
+    c = load_config(cfg(tmp_path))
+    md = run_live(c, fx, RULES, 1, worst_case_run_usd(c.investigator) + 0.001, object(), t2, tmp_path / "out",
+                  tier2_prices=(1e6, 1e6))
+    assert t2.n == 0
+    assert json.loads((md.parent / "scorecard.json").read_text())["fixtures"][0]["tier2_categories"] == [evaluate.SKIPPED]
+
+
+def test_tier2_failure_midway_still_charges_completed_batches(tmp_path, monkeypatch):
+    fx = mini(tmp_path, {"a": {}})
+    _one_replay(monkeypatch, _clusters(20))  # two batches of at most 15
+    t2 = UsageT2(fail_on=2)  # first batch completes (its reply covers one id, so the batch is unparseable), then raises
+    md = run_live(load_config(cfg(tmp_path)), fx, RULES, 1, 100.0, object(), t2, tmp_path / "out", tier2_prices=(1.0, 1.0))
+    data = json.loads((md.parent / "scorecard.json").read_text())
+    assert data["spent_usd"] >= 2.0 - 1e-9  # the completed call: 1M in + 1M out at $1 each
+
+
+def test_failed_replay_is_charged_its_worst_case(tmp_path, monkeypatch):
+    fx = mini(tmp_path, {"a": {}})
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(evaluate, "replay_investigation", boom)
+    c = load_config(cfg(tmp_path))
+    from logwatch.controls import worst_case_run_usd
+    md = run_live(c, fx, RULES, 2, 100.0, object(), None, tmp_path / "out")
+    data = json.loads((md.parent / "scorecard.json").read_text())
+    assert abs(data["spent_usd"] - worst_case_run_usd(c.investigator)) < 1e-9 and data["spent_is_upper_bound"]
+    assert "upper bound" in md.read_text() and data["stopped_early"]
+
+
+def test_per_run_table_for_multi_run_fixtures(tmp_path, monkeypatch):
+    fx = mini(tmp_path, {"a": {"cause_category": "oom"}})
+    monkeypatch.setattr(evaluate, "replay_investigation",
+                        FakeReplays([([result("oom")], [2], []), ([result("network")], [2], ["x"])]))
+    md = run_live(load_config(cfg(tmp_path)), fx, RULES, 2, 100.0, object(), None, tmp_path / "out")
+    text = md.read_text()
+    assert "### Runs: a" in text and "| 2 | network | no | 2/2 | 2 |" in text and "Pass (per replay)" in text
+
+
+def test_output_dir_collision_gets_a_suffix(tmp_path, monkeypatch):
+    fx = mini(tmp_path, {"a": {}})
+    monkeypatch.setattr(evaluate, "replay_investigation",
+                        FakeReplays([([result("oom")], [2], []) for _ in range(2)]))
+    class Fixed:
+        @staticmethod
+        def now(tz=None):
+            from datetime import datetime
+            return datetime(2026, 1, 1, tzinfo=tz)
+    monkeypatch.setattr(evaluate, "datetime", Fixed)
+    c = load_config(cfg(tmp_path))
+    a = run_live(c, fx, RULES, 1, 100.0, object(), None, tmp_path / "out")
+    b = run_live(c, fx, RULES, 1, 100.0, object(), None, tmp_path / "out")
+    assert a.parent != b.parent and a.exists() and b.exists()

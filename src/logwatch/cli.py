@@ -64,6 +64,10 @@ def _parser() -> argparse.ArgumentParser:
     ev.add_argument("--max-usd", type=float, default=None, metavar="X", help="required: the eval's own dollar cap")
     ev.add_argument("--fixtures", default="fixtures")
     ev.add_argument("--only", metavar="NAME", help="one fixture directory name")
+    ev.add_argument("--tier2-price-in", type=float, default=0.10, metavar="USD",
+                    help="Tier 2 input price, USD per million tokens (default 0.10, Claude Haiku 5.5)")
+    ev.add_argument("--tier2-price-out", type=float, default=0.50, metavar="USD",
+                    help="Tier 2 output price, USD per million tokens (default 0.50, Claude Haiku 5.5)")
     ev.add_argument("--rules", default=None, help="rules file (default: the config's)")
     g = sub.add_parser("suggest-config", help="print a draft config from the running OpenRC services")
     g.add_argument("--all", action="store_true", help="include system services (sshd, crond, ...)")
@@ -186,6 +190,16 @@ def _eval(args: argparse.Namespace) -> int:
     if os.geteuid() == 0:
         return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "eval", args.config, "--live",
                              "--runs", str(args.runs), "--max-usd", str(args.max_usd)], "eval")
+    prices = (args.tier2_price_in, args.tier2_price_out)
+    if not all(math.isfinite(p) and p >= 0 for p in prices):
+        print("logwatch: eval --tier2-price-in and --tier2-price-out must be finite and not negative", file=sys.stderr)
+        return 2
+    found = sorted(p.parent.name for p in Path(args.fixtures).glob("*/investigator.json"))
+    if args.only is not None:
+        found = [n for n in found if n == args.only]
+    if not found:
+        print("logwatch: eval found no investigator fixtures to run (check --fixtures and --only)", file=sys.stderr)
+        return 2
     config = load_config(Path(args.config))
     ic = config.investigator
     if ic is None or not ic.base_url or not ic.api_key_env:
@@ -200,7 +214,8 @@ def _eval(args: argparse.Namespace) -> int:
     if t2key:
         tier2 = AnthropicClient(config.llm.base_url, t2key, config.llm.model)
     md = run_live(config, Path(args.fixtures), Path(args.rules or config.rules_path), args.runs, args.max_usd,
-                  AnthropicToolClient(ic.base_url, key), tier2, Path(config.report_dir) / "eval", only=args.only)
+                  AnthropicToolClient(ic.base_url, key), tier2, Path(config.report_dir) / "eval", only=args.only,
+                  tier2_prices=prices)
     print(f"scorecard: {md}")
     return 0
 
