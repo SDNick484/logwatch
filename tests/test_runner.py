@@ -245,7 +245,7 @@ def test_failing_scan_does_not_cost_the_digest(tmp_path):
 from dataclasses import replace  # noqa: E402
 
 from logwatch.config import InvestigatorConfig  # noqa: E402
-from logwatch.llm import AnthropicClient, AnthropicToolClient  # noqa: E402
+from logwatch.llm import AnthropicClient  # noqa: E402
 from logwatch.runner import build_runtime  # noqa: E402
 
 
@@ -287,7 +287,7 @@ def test_digest_prunes_old_rows(tmp_path):
     config, state = setup(tmp_path, "app")
     state.add_usage(NOW - timedelta(days=91), "classify", "m", {"input_tokens": 1}, "x")
     state.add_cluster_history("2025-11-01", [("c00000001", "app", "t", 1, None, None, None)])
-    state.request_investigation("tier1:app", "tier1", "app", "t", {}, NOW - timedelta(days=31), 60, status="skipped:stale")
+    state.add_investigation("tier1:app", "tier1", "app", "t", {}, NOW - timedelta(days=31), status="skipped", reason="stale")
     digest_cycle(config, state, None, NOW)
     for table in ("usage", "cluster_history", "investigations"):
         assert state._db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
@@ -307,17 +307,80 @@ def _inv_config(tmp_path):
     return load_config(p)
 
 
-def test_runtime_without_investigator_key_prints_one_line(tmp_path, capsys):
+def test_runtime_without_investigator_key_is_silent(tmp_path, capsys):
     rt = build_runtime(_inv_config(tmp_path), env={"LOGWATCH_HA_TOKEN": "t"})
     assert rt.investigator is not None and rt.investigator.client is None
-    assert capsys.readouterr().err.count("LOGWATCH_INVESTIGATOR_API_KEY is not set") == 1
+    assert "LOGWATCH_INVESTIGATOR_API_KEY" not in capsys.readouterr().err  # the worker reports a missing key
 
 
-def test_runtime_with_investigator_key(tmp_path):
+def test_runtime_never_builds_a_model_client_for_the_investigator(tmp_path):
+    # The service only queues: the worker process holds the key and calls the model.
     rt = build_runtime(_inv_config(tmp_path), env={"LOGWATCH_HA_TOKEN": "t", "LOGWATCH_INVESTIGATOR_API_KEY": "k2"})
-    assert isinstance(rt.investigator.client, AnthropicToolClient) and rt.investigator.probe is rt.probe
+    assert rt.investigator.client is None and rt.investigator.probe is rt.probe and rt.investigator.rules is rt.rules
 
 
 def test_runtime_investigator_absent(tmp_path):
     config = replace(_inv_config(tmp_path), investigator=None)
     assert build_runtime(config, env={"LOGWATCH_HA_TOKEN": "t"}).investigator is None
+
+
+def test_high_finding_gets_alert_row(tmp_path):
+    config, state = setup(tmp_path, "app")
+    collect_cycle(config, state, RULES, NOW, cf_fetch=lambda since: denied(40))
+    rows = state.recent_alerts(NOW - timedelta(hours=1))
+    assert [(r.kind, r.key, r.source) for r in rows] == [
+        ("finding", "finding:access-denied:dinner.example.com", "cloudflare-access")]
+
+
+def _medium_finding_rows(tmp_path, **inv):
+    from dataclasses import replace
+
+    from logwatch.config import InvestigatorConfig, TriggerPolicy
+
+    config, state = setup(tmp_path, "app")
+    policy = TriggerPolicy(**inv) if inv else TriggerPolicy()
+    config = replace(config, investigator=InvestigatorConfig(enabled=True, base_url="http://x", api_key_env="K", triggers=policy))
+    write(tmp_path, "app", "/.env", 404, 25)
+    collect_cycle(config, state, RULES, NOW)
+    assert [f.severity for f in state.findings_since(NOW)] == ["medium"]
+    return [(r.kind, r.status, r.alert_id) for r in state.queued()], titles(state)
+
+
+def test_medium_finding_is_queued_when_the_policy_floor_is_medium(tmp_path):
+    queued, notes = _medium_finding_rows(tmp_path, findings_min_severity="medium")
+    assert queued == [("finding", "queued", None)] and notes == []  # medium findings still do not notify
+
+
+def test_medium_finding_writes_no_row_under_the_default_policy(tmp_path):
+    assert _medium_finding_rows(tmp_path) == ([], [])
+
+
+# -- the service loop --------------------------------------------------------------------
+
+def test_service_tick_keeps_the_cycle_order_and_runs_the_supervisor_last(tmp_path, monkeypatch):
+    import logwatch.runner as runner
+    from logwatch.notify import MemoryNotifier
+    from logwatch.runner import Runtime, Service
+    from logwatch.services import ScriptedProbe
+
+    config, state = setup(tmp_path, "app")
+    config = replace(config, tier1_interval_s=10, collect_interval_s=20)
+    order = []
+    monkeypatch.setattr(runner, "tier1_cycle", lambda *a: order.append("tier1"))
+    monkeypatch.setattr(runner, "collect_cycle", lambda *a: order.append("collect"))
+    monkeypatch.setattr(runner, "flush", lambda *a: order.append("notify"))
+    state.set_kv("digest:last", datetime.now().astimezone().isoformat())
+
+    class Sup:
+        def tick(self):
+            order.append("supervisor")
+            raise RuntimeError("a broken pass must not stop the loop")
+
+    rt = Runtime(probe=ScriptedProbe([{}]), notifier=MemoryNotifier(), client=None, rules=RULES, cf_fetch=None)
+    service = Service(config, "c.yaml", rt, state, Sup())
+    service.tick(100.0)
+    service.tick(105.0)
+    service.tick(110.0)
+    assert order == ["tier1", "collect", "notify", "supervisor", "notify", "supervisor",
+                     "tier1", "notify", "supervisor"]
+    Service(config, "c.yaml", rt, state, None).tick(100.0)  # Phase 1: no supervisor, nothing else runs

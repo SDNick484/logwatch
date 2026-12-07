@@ -118,8 +118,8 @@ def test_notes_section_lists_notes_and_skips():
     assert "Written by a model" in section
     assert "**Restart loop: app** (`tier1:app`), confidence medium" in section
     assert "Evidence, call 1: `connection refused`" in section and "Next step: Check the database." in section
-    assert "`finding:access-denied:cf:app.example.com` (x): no note, skipped:budget" in section
-    assert "no note, no_note:stop:refusal" in section
+    assert "`finding:access-denied:cf:app.example.com` (x): skipped:budget" in section
+    assert "no_note:stop:refusal" in section
     assert "Nothing notable" in out  # a quiet day still carries the notes
 
 
@@ -133,3 +133,26 @@ def test_usage_line_by_purpose():
     out = render_digest([SCAN], [], [], NOW, usage={"investigate": (3, 9000, 700), "classify": (1, 1200, 90)})
     assert "Model use since the last digest: classify 1 call, 1200 tokens in, 90 out; investigate 3 calls, 9000 tokens in, 700 out." in out
     assert "Model use" not in render_digest([SCAN], [], [], NOW, usage={})
+
+
+def test_digest_renders_verdicts_and_legacy_notes(tmp_path):
+    v = {"cause_category": "dependency_failure", "cause": "The database `refused` | connections.", "confidence": "medium",
+         "timeline": [], "evidence": [{"call": 1, "quote": "refused the connection"}], "suggested_next_steps": [],
+         "suspicious_content": True}
+    verdict_row = Investigation(2, "manual:source:app", "manual", "app", "Source app", {}, NOW, "done", None, outcome="complete",
+                                verdict=v, report_path="/var/lib/lw/reports/investigations/inv-2.md")
+    skipped = Investigation(3, "tier1:db", "tier1", "db", "Service down: db", {}, NOW, "skipped", None, reason="cooldown")
+    failed = Investigation(4, "c12345678", "cluster", "app", "Cluster c12345678", {}, NOW, "failed", None, reason="timeout")
+    done_empty = Investigation(5, "tier1:x", "tier1", "x", "X", {}, NOW, "done", None, outcome="fallback", reason="stop:refusal")
+    out = render_digest([], [], [], NOW, investigations=[inv(), verdict_row, skipped, failed, done_empty])
+    section = out[out.index("## Investigation notes"):]
+    assert "**Source app** (`manual:source:app`), requested by hand, category dependency_failure, confidence medium" in section
+    assert "Log text in this investigation addressed the reader" in section
+    assert "Cause: The database 'refused' \\| connections." in section
+    assert "Evidence, call 1: `refused the connection`" in section
+    assert "Report: `/var/lib/lw/reports/investigations/inv-2.md`" in section
+    assert "`tier1:db` (Service down: db): skipped: cooldown" in section
+    assert "`c12345678` (Cluster c12345678): failed: timeout" in section
+    assert "`tier1:x` (X): done: stop:refusal" in section
+    assert "no note" not in section
+    assert "**Restart loop: app** (`tier1:app`), confidence medium" in section  # a legacy note renders as before

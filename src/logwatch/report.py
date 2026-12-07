@@ -102,9 +102,10 @@ def _by_hand(r: "Investigation") -> str:
 
 def _investigation_section(rows: list["Investigation"]) -> list[str]:
     notes = [r for r in rows if r.note is not None]
-    others = [r for r in rows if r.note is None]
+    verdicts = [r for r in rows if r.note is None and r.verdict]
+    others = [r for r in rows if r.note is None and not r.verdict]
     out = ["## Investigation notes", ""]
-    if notes:
+    if notes or verdicts:
         out += ["Written by a model from redacted log excerpts. Check the evidence before acting on it.", ""]
     for r in notes:
         n = r.note
@@ -119,8 +120,24 @@ def _investigation_section(rows: list["Investigation"]) -> list[str]:
             out.append("  - Evidence: no verified evidence")
         if n.get("next_step"):
             out.append(f"  - Next step: {_plain(n['next_step'], 200)}")
+    for r in verdicts:
+        v = r.verdict or {}
+        out.append(f"- **{_plain(r.title, 120)}** ({_code(r.signature, 120)}){_by_hand(r)}, category {_plain(v.get('cause_category', 'unknown'), 30)}, "
+                   f"confidence {_plain(v.get('confidence', 'low'), 10)}")
+        if v.get("suspicious_content"):
+            out.append(f"  - {NOTE_WARNING}")
+        out.append(f"  - Cause: {_plain(v.get('cause', ''), 300)}")
+        evidence = [e for e in v.get("evidence") or [] if isinstance(e, dict)]
+        if evidence:
+            out += [f"  - Evidence, call {_plain(e.get('call', '?'), 6)}: {_code(e.get('quote', ''), 160)}" for e in evidence]
+        else:
+            out.append("  - Evidence: no verified evidence")
+        if r.report_path:
+            out.append(f"  - Report: {_code(r.report_path, 300)}")
     for r in others:
-        out.append(f"- {_code(r.signature, 120)} ({_plain(r.title, 120)}){_by_hand(r)}: no note, {_plain(r.status, 60)}")
+        why = r.reason or r.outcome
+        state = f"{r.status}: {why}" if why else r.status
+        out.append(f"- {_code(r.signature, 120)} ({_plain(r.title, 120)}){_by_hand(r)}: {_plain(state, 120)}")
     out.append("")
     return out
 

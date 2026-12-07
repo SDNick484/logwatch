@@ -105,6 +105,10 @@ class RuleSet:
             )
         return cls(noise, rules)
 
+    def names(self) -> set[str]:
+        """Every rule name in the file (the only rule names memory may hold)."""
+        return {r.name for r in self._rules}
+
     def text_matches(self, rule_name: str, text: str) -> bool:
         """Whether a rule's text matchers match a bare line (its source restriction and field matchers aside)."""
         e = Event(source="", file="", ts=None, text=text)

@@ -137,25 +137,24 @@ def test_new_tables_are_added_to_an_existing_database(tmp_path):
 
 def test_investigation_lifecycle(tmp_path):
     s = _state(tmp_path)
-    a = s.request_investigation("tier1:app", "tier1", "app", "Service down: app", {"alert": "x"}, NOW, 3600)
-    assert s.request_investigation("tier1:app", "tier1", "app", "Restart loop: app", {}, NOW + timedelta(minutes=5), 3600) is None
-    assert [i.id for i in s.pending_investigations(("tier1",))] == [a]
-    assert s.pending_investigations(("cluster",)) == []
-    s.start_investigation(a, NOW)
-    assert s.investigations_started(NOW - timedelta(hours=1)) == 1
-    s.finish_investigation(a, "done", NOW, {"cause": "c"}, 10, 2)
-    (row,) = s.investigations_finished(NOW - timedelta(hours=1))
-    assert (row.status, row.note, row.input_tokens, row.payload, row.requested) == ("done", {"cause": "c"}, 10, {"alert": "x"}, NOW)
-    assert s.investigations_finished(NOW + timedelta(seconds=1)) == []
+    a = s.add_investigation("tier1:app", "tier1", "app", "Service down: app", {"alert": "x"}, NOW, status="queued")
+    assert [i.id for i in s.queued()] == [a]
+    assert s.claim(a, "tok", "service", NOW + timedelta(minutes=3), NOW)
+    assert s.started_since(NOW - timedelta(hours=1)) == 1
+    assert s.finish(a, "tok", status="done", reason="", outcome="complete", now=NOW, verdict={"cause": "c"},
+                    input_tokens=10, output_tokens=2)
+    (row,) = s.finished_since(NOW - timedelta(hours=1))
+    assert (row.status, row.verdict, row.input_tokens, row.payload, row.requested) == ("done", {"cause": "c"}, 10, {"alert": "x"}, NOW)
+    assert s.finished_since(NOW + timedelta(seconds=1)) == []
     s.prune_investigations(NOW + timedelta(days=1))
     assert s.get_investigation(a) is None
 
 
 def test_skipped_request_is_finished_at_once(tmp_path):
     s = _state(tmp_path)
-    s.request_investigation("c12345678", "cluster", "app", "t", {}, NOW, 60, status="skipped:suspicious")
-    assert s.pending_investigations(("cluster",)) == []
-    assert [i.status for i in s.investigations_finished(NOW)] == ["skipped:suspicious"]
+    s.add_investigation("c12345678", "cluster", "app", "t", {}, NOW, status="skipped", reason="suspicious")
+    assert s.queued() == []
+    assert [(i.status, i.reason) for i in s.finished_since(NOW)] == [("skipped", "suspicious")]
 
 
 def test_cluster_history_and_pruning(tmp_path):
@@ -181,3 +180,217 @@ def test_usage_rows_sums_and_pruning(tmp_path):
     assert s.usage_summary(NOW - timedelta(hours=1)) == {"classify": (1, 100, 10), "investigate": (1, 155, 10)}
     s.prune_usage(NOW - timedelta(days=90))
     assert s.usage_totals("investigate", NOW - timedelta(days=365)) == (155, 10)
+
+
+def test_open_alert_logs_once_and_clear_closes(tmp_path):
+    s = _state(tmp_path)
+    assert s.alert_id("svc:a:down") is None
+    s.open_alert("svc:a:down", "high", "t", "m", NOW)
+    s.open_alert("svc:a:down", "high", "t", "m", NOW)
+    first = s.alert_id("svc:a:down")
+    assert first is not None
+    assert len(s.recent_alerts(NOW - timedelta(hours=1))) == 1
+    later = NOW + timedelta(minutes=5)
+    s.clear_alert("svc:a:down", later)
+    rec = s.get_alert(first)
+    assert rec.cleared == later and rec.kind == "service_down" and rec.source == "a"
+    assert s.alert_id("svc:a:down") is None
+    s.open_alert("svc:a:down", "high", "t", "m", later)
+    second = s.alert_id("svc:a:down")
+    assert second is not None and second != first
+    assert len(s.recent_alerts(NOW - timedelta(hours=1))) == 2
+
+
+def test_alert_kind_mapping():
+    from logwatch.state import alert_kind
+    assert alert_kind("svc:n:down") == ("service_down", "n")
+    assert alert_kind("svc:n:loop") == ("restart_loop", "n")
+    assert alert_kind("ctr:n:down") == ("container_down", "n")
+    assert alert_kind("svc:n:unknown") == ("service_unknown", "n")
+    assert alert_kind("src:n:quiet") == ("log_quiet", "n")
+    assert alert_kind("src:/var/log/a.log:unreadable") == ("log_unreadable", "")
+    assert alert_kind("whatever") == ("other", "")
+
+
+def test_log_alert_point_event(tmp_path):
+    s = _state(tmp_path)
+    i = s.log_alert("oom_kill", "app", "oom:app", "high", "OOM kill: app", "msg", NOW)
+    rec = s.get_alert(i)
+    assert rec.opened == rec.cleared == NOW
+    assert (rec.kind, rec.source, rec.key, rec.severity, rec.title, rec.message) == (
+        "oom_kill", "app", "oom:app", "high", "OOM kill: app", "msg")
+    assert s.get_alert(9999) is None
+    assert s.alert_id("oom:app") is None
+
+
+def test_recent_alerts_window_and_prune(tmp_path):
+    s = _state(tmp_path)
+    old = s.log_alert("finding", "x", "k1", "high", "t", "m", NOW - timedelta(days=40))
+    new = s.log_alert("finding", "x", "k2", "high", "t", "m", NOW)
+    assert [r.id for r in s.recent_alerts(NOW - timedelta(days=1))] == [new]
+    assert [r.id for r in s.recent_alerts(NOW - timedelta(days=50))] == [old, new]
+    s.prune_alert_log(NOW - timedelta(days=30))
+    assert s.get_alert(old) is None and s.get_alert(new) is not None
+
+
+# -- investigation queue -----------------------------------------------------------------
+
+_V1_TABLE = """CREATE TABLE investigations (id INTEGER PRIMARY KEY AUTOINCREMENT, signature TEXT NOT NULL,
+    kind TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL, requested REAL NOT NULL,
+    started REAL, finished REAL, status TEXT NOT NULL, note TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0)"""
+
+
+def _queue(tmp_path, n=2):
+    s = _state(tmp_path)
+    ids = [s.add_investigation(f"sig{i}", "cluster", f"app{i}", "t", {}, NOW, status="queued") for i in range(n)]
+    return s, ids
+
+
+def test_migrates_v1_rows(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "s.db"
+    db = sqlite3.connect(path)
+    db.execute(_V1_TABLE)
+    for i, st in enumerate(["pending", "done", "skipped:budget", "no_note:max_turns"]):
+        db.execute("INSERT INTO investigations (signature, kind, source, title, payload, requested, status, note) "
+                   "VALUES (?,?,?,?,?,?,?,?)", (f"s{i}", "tier1", "app", "t", "{}", NOW.timestamp(), st,
+                                                 '{"cause": "c"}' if st == "done" else None))
+    db.commit()
+    db.close()
+
+    def view(s):
+        return [(r.status, r.reason, r.outcome) for r in s.list_investigations(NOW - timedelta(days=1))]
+
+    expected = [("queued", "", ""), ("done", "", "complete"), ("skipped", "budget", ""), ("failed", "max_turns", "")]
+    s = State(path)
+    assert view(s) == expected
+    assert s.get_investigation(3).status == "skipped"
+    assert s.get_investigation(3).note is None and s.get_investigation(2).note == {"cause": "c"}
+    s.close()
+    s = State(path)
+    assert view(s) == expected
+    s.close()
+
+
+def test_migration_runs_once(tmp_path):
+    s = _state(tmp_path)
+    a = s.add_investigation("sig", "cluster", "app", "t", {}, NOW, status="done")  # new-schema row, outcome ''
+    s.close()
+    s = _state(tmp_path)
+    assert s.get_investigation(a).outcome == ""
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 3
+    s.close()
+
+
+def _open_v1(path, barrier):
+    barrier.wait(10)
+    State(path).close()
+
+
+def test_concurrent_open_of_v1_database(tmp_path):
+    import multiprocessing as mp
+    import sqlite3
+
+    for trial in range(8):
+        path = tmp_path / f"v1-{trial}.db"
+        db = sqlite3.connect(path)
+        db.execute(_V1_TABLE)
+        db.execute("INSERT INTO investigations (signature, kind, source, title, payload, requested, status) "
+                   "VALUES ('s','tier1','app','t','{}',0,'pending')")
+        db.commit()
+        db.close()
+        ctx = mp.get_context("spawn")
+        barrier = ctx.Barrier(4)
+        procs = [ctx.Process(target=_open_v1, args=(path, barrier)) for _ in range(4)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(60)
+        assert [p.exitcode for p in procs] == [0, 0, 0, 0]
+        s = State(path)
+        assert [r.status for r in s.list_investigations(NOW - timedelta(days=99999))] == ["queued"]
+        s.close()
+
+
+def test_queue_lifecycle(tmp_path):
+    s = _state(tmp_path)
+    a = s.add_investigation("sig", "cluster", "app", "t", {"k": 1}, NOW, status="queued", alert_id=7, retry_of=3)
+    b = s.add_investigation("sig2", "cluster", "app2", "t", {}, NOW + timedelta(seconds=1), status="skipped",
+                            reason="budget")
+    assert [i.id for i in s.queued()] == [a] and s.running() == []
+    assert (s.queued()[0].alert_id, s.queued()[0].retry_of, s.queued()[0].payload) == (7, 3, {"k": 1})
+    dl = NOW + timedelta(seconds=180)
+    assert s.claim(a, "tok", "w1", dl, NOW)
+    (r,) = s.running()
+    assert (r.id, r.status, r.run_token, r.owner, r.deadline, r.pid) == (a, "running", "tok", "w1", dl, None)
+    s.set_pid(a, "other", 1)
+    s.set_pid(a, "tok", 4242)
+    assert s.running()[0].pid == 4242
+    assert s.started_since(NOW - timedelta(hours=1)) == 1
+    assert s.finish(a, "tok", status="done", reason="", outcome="complete", now=NOW, verdict={"cause": "x"},
+                    report_path="r.md", transcript_path="t.json", input_tokens=5, output_tokens=2, cost_usd=0.01)
+    row = s.get_investigation(a)
+    assert (row.status, row.outcome, row.verdict, row.report_path, row.transcript_path, row.input_tokens,
+            row.cost_usd) == ("done", "complete", {"cause": "x"}, "r.md", "t.json", 5, 0.01)
+    c = s.add_investigation("sig3", "cluster", "app3", "t", {}, NOW, status="queued")
+    s.set_status(c, "skipped", "stale", NOW)
+    assert [(i.id, i.reason) for i in s.list_investigations(NOW - timedelta(days=1), "skipped")] == [(b, "budget"), (c, "stale")]
+    s.set_status(a, "skipped", "stale", NOW)  # not queued: unchanged
+    assert s.get_investigation(a).status == "done"
+
+
+def test_claim_is_exclusive(tmp_path):
+    s, (a, b) = _queue(tmp_path)
+    dl = NOW + timedelta(minutes=3)
+    assert s.claim(a, "ta", "w", dl, NOW) is True
+    assert s.claim(b, "tb", "w", dl, NOW) is False
+    assert s.claim(a, "tx", "w", dl, NOW) is False
+    assert s.finish(a, "ta", status="done", reason="", outcome="complete", now=NOW)
+    assert s.claim(b, "tb", "w", dl, NOW) is True
+
+
+def test_claim_across_connections(tmp_path):
+    s1, (a, b) = _queue(tmp_path)
+    s2 = _state(tmp_path)
+    dl = NOW + timedelta(minutes=3)
+    results = [s1.claim(a, "t1", "w", dl, NOW), s2.claim(b, "t2", "w", dl, NOW)]
+    assert results.count(True) == 1
+    assert len(s1.running()) == 1 and len(s2.running()) == 1
+
+
+def test_finish_fenced_by_token(tmp_path):
+    s, (a, _) = _queue(tmp_path)
+    s.claim(a, "right", "w", NOW + timedelta(minutes=3), NOW)
+    assert s.finish(a, "wrong", status="done", reason="", outcome="complete", now=NOW) is False
+    assert s.get_investigation(a).status == "running"
+    assert s.finish(a, "right", status="done", reason="", outcome="complete", now=NOW) is True
+    assert s.finish(a, "right", status="failed", reason="again", outcome="", now=NOW) is False
+
+
+def test_finish_after_fail_is_rejected(tmp_path):
+    s, (a, _) = _queue(tmp_path)
+    s.claim(a, "old", "w", NOW + timedelta(minutes=3), NOW)
+    s.fail(a, "interrupted", NOW)
+    assert s.finish(a, "old", status="done", reason="", outcome="complete", now=NOW) is False
+    row = s.get_investigation(a)
+    assert (row.status, row.reason) == ("failed", "interrupted")
+
+
+def test_active_for_source_and_ran_for_signature(tmp_path):
+    s = _state(tmp_path)
+    since = NOW - timedelta(hours=1)
+    assert s.active_for_source("app", since) is None and not s.ran_for_signature("sig", since)
+    old = s.add_investigation("sig", "cluster", "app", "t", {}, NOW - timedelta(hours=5), status="done")
+    sk = s.add_investigation("sig", "cluster", "app", "t", {}, NOW, status="skipped", reason="budget")
+    assert s.active_for_source("app", since) is None  # skipped does not count, old is out of the window
+    assert s.ran_for_signature("sig", NOW - timedelta(hours=6)) and not s.ran_for_signature("sig", since)
+    q = s.add_investigation("sig", "cluster", "app", "t", {}, NOW, status="queued")
+    assert s.active_for_source("app", since).id == q
+    assert not s.ran_for_signature("sig", since)  # queued has not run
+    s.claim(q, "t", "w", NOW + timedelta(minutes=3), NOW)
+    assert s.ran_for_signature("sig", since)
+    assert s.active_for_source("other", since) is None
+    assert s.active_for_source("app", since).status == "running"
+    assert old != sk

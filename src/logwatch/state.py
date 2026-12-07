@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .enums import CAUSE_CATEGORIES, CONFIDENCES, MEMORY_KINDS, OUTCOMES
 from .events import Event, Finding
+from .redact import redact
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursors (path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL);
@@ -30,9 +34,72 @@ CREATE TABLE IF NOT EXISTS cluster_history (cluster_id TEXT NOT NULL, day TEXT N
     PRIMARY KEY (cluster_id, day));
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, purpose TEXT NOT NULL,
     model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
-    cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, audit TEXT NOT NULL);
+    cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, audit TEXT NOT NULL,
+    cost_usd REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS usage_idx ON usage (purpose, ts);
+CREATE TABLE IF NOT EXISTS alert_log (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+    source TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL,
+    message TEXT NOT NULL, opened REAL NOT NULL, cleared REAL);
+CREATE INDEX IF NOT EXISTS alert_log_key ON alert_log (key, cleared);
+CREATE INDEX IF NOT EXISTS alert_log_opened ON alert_log (opened);
 """
+
+
+def _in(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{v}'" for v in values)
+
+
+# CHECK enums are frozen at table creation; changing an enum needs a table-rebuild migration.
+# schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
+_V3_DDL = (
+    "CREATE TABLE IF NOT EXISTS access_events (id INTEGER PRIMARY KEY, ts REAL NOT NULL, app TEXT NOT NULL, "
+    "action TEXT NOT NULL, address TEXT NOT NULL, country TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS access_events_ts ON access_events (ts)",
+    # Memory is enum-only: no column can hold free text, and CHECK constraints enforce it.
+    "CREATE TABLE IF NOT EXISTS investigation_memory ("
+    "inv_id INTEGER PRIMARY KEY, "
+    "day TEXT NOT NULL CHECK (day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'), "
+    "source TEXT NOT NULL CHECK (source NOT GLOB '*[^A-Za-z0-9._-]*' AND length(source) BETWEEN 1 AND 64), "
+    f"alert_kind TEXT NOT NULL CHECK (length(alert_kind) <= 80 AND alert_kind <> 'finding:' AND "
+    f"(alert_kind IN ({_in(MEMORY_KINDS)}) OR "
+    "(alert_kind GLOB 'finding:*' AND alert_kind NOT GLOB '*[^A-Za-z0-9._:-]*'))), "
+    f"cause_category TEXT NOT NULL CHECK (cause_category IN ({_in(CAUSE_CATEGORIES)})), "
+    f"confidence TEXT NOT NULL CHECK (confidence IN ({_in(CONFIDENCES)})), "
+    f"outcome TEXT NOT NULL CHECK (outcome IN ({_in(OUTCOMES)})))",
+    "CREATE INDEX IF NOT EXISTS investigation_memory_idx ON investigation_memory (source, day)",
+)
+_SCHEMA += ";\n".join(_V3_DDL) + ";\n"
+
+
+@dataclass(frozen=True)
+class AlertRecord:
+    id: int
+    kind: str
+    source: str
+    key: str
+    severity: str
+    title: str
+    message: str
+    opened: datetime
+    cleared: datetime | None
+
+
+_ALERT_SUFFIX = {
+    ("svc", "down"): "service_down", ("svc", "loop"): "restart_loop", ("ctr", "down"): "container_down",
+    ("svc", "unknown"): "service_unknown", ("src", "quiet"): "log_quiet",
+}
+
+
+def alert_kind(key: str) -> tuple[str, str]:
+    """Map an alert key to (kind, source name)."""
+    parts = key.split(":")
+    if len(parts) >= 3:
+        head, tail, name = parts[0], parts[-1], ":".join(parts[1:-1])
+        if (head, tail) == ("src", "unreadable"):
+            return "log_unreadable", ""
+        if (head, tail) in _ALERT_SUFFIX:
+            return _ALERT_SUFFIX[(head, tail)], name
+    return "other", ""
 
 
 @dataclass(frozen=True)
@@ -50,10 +117,22 @@ class Investigation:
     title: str
     payload: dict
     requested: datetime
-    status: str  # pending, done, skipped:<why>, or no_note:<why>
-    note: dict | None = None
+    status: str  # queued, running, done, failed, or skipped
+    note: dict | None = None  # the first investigator's note, kept for rows written before verdicts
     input_tokens: int = 0
     output_tokens: int = 0
+    reason: str = ""
+    outcome: str = ""  # complete, budget_exhausted, kill_switch, or fallback, once done
+    owner: str = ""
+    pid: int | None = None
+    run_token: str = ""  # fencing token: only the holder of the claim's token may finish the row
+    deadline: datetime | None = None
+    alert_id: int | None = None
+    retry_of: int | None = None
+    verdict: dict | None = None
+    report_path: str = ""
+    transcript_path: str = ""
+    cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -65,14 +144,39 @@ class HistoryRow:
     suspicious: bool | None
 
 
-_INV_COLS = "id, signature, kind, source, title, payload, requested, status, note, input_tokens, output_tokens"
+def token_count(usage: dict, key: str) -> int:
+    """One token counter from a usage dict; anything but a non-negative int counts as 0."""
+    v = usage.get(key) if isinstance(usage, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+_SCHEMA_VERSION = 3  # PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd, 3 = access_events + memory
+_INV_COLS = (
+    "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
+    "deadline, alert_id, retry_of, verdict, report_path, transcript_path, input_tokens, output_tokens, cost_usd, note"
+)
+# columns added after the first investigator; _migrate adds any that an older database lacks
+_INV_ADDED = (
+    ("reason", "TEXT NOT NULL DEFAULT ''"), ("outcome", "TEXT NOT NULL DEFAULT ''"),
+    ("owner", "TEXT NOT NULL DEFAULT ''"), ("pid", "INTEGER"), ("run_token", "TEXT NOT NULL DEFAULT ''"),
+    ("deadline", "REAL"), ("alert_id", "INTEGER"), ("retry_of", "INTEGER"), ("verdict", "TEXT"),
+    ("report_path", "TEXT NOT NULL DEFAULT ''"), ("transcript_path", "TEXT NOT NULL DEFAULT ''"),
+    ("cost_usd", "REAL NOT NULL DEFAULT 0"),
+)
+
+
+def _ts(v: float | None) -> datetime | None:
+    return datetime.fromtimestamp(v, timezone.utc) if v is not None else None
 
 
 def _investigation(row: tuple) -> Investigation:
-    id_, sig, kind, source, title, payload, requested, status, note, tin, tout = row
+    (id_, sig, kind, source, title, payload, requested, status, reason, outcome, owner, pid, token, deadline,
+     alert_id, retry_of, verdict, report_path, transcript_path, tin, tout, cost, note) = row
     return Investigation(
         id_, sig, kind, source, title, json.loads(payload), datetime.fromtimestamp(requested, timezone.utc),
         status, json.loads(note) if note else None, tin, tout,
+        reason, outcome, owner, pid, token, _ts(deadline), alert_id, retry_of,
+        json.loads(verdict) if verdict else None, report_path, transcript_path, cost,
     )
 
 
@@ -84,8 +188,16 @@ class State:
         """
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(db_path), isolation_level=None, timeout=busy_timeout_s)
-        self._db.execute("PRAGMA journal_mode=WAL")
+        for attempt in range(50):  # switching to WAL does not honour the busy timeout when openers race
+            try:
+                self._db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.05)
         self._db.executescript(_SCHEMA)
+        self._migrate()
 
     def close(self) -> None:
         self._db.close()
@@ -120,10 +232,107 @@ class State:
             "INSERT OR IGNORE INTO alerts (key, severity, title, message, opened) VALUES (?,?,?,?,?)",
             (key, severity, title, message, now.timestamp()),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        kind, source = alert_kind(key)
+        self._alert_log_write(
+            "record an alert in",
+            "INSERT INTO alert_log (kind, source, key, severity, title, message, opened) VALUES (?,?,?,?,?,?,?)",
+            (kind, source, key, severity, title, message, now.timestamp()),
+        )
+        return True
 
     def clear_alert(self, key: str, now: datetime) -> bool:
-        return self._db.execute("DELETE FROM alerts WHERE key=?", (key,)).rowcount == 1
+        cleared = self._db.execute("DELETE FROM alerts WHERE key=?", (key,)).rowcount == 1
+        if cleared:
+            self._alert_log_write("clear an alert in", "UPDATE alert_log SET cleared=? WHERE key=? AND cleared IS NULL",
+                                  (now.timestamp(), key))
+        return cleared
+
+    def log_alert(self, kind: str, source: str, key: str, severity: str, title: str, message: str,
+                  now: datetime) -> int | None:
+        """Record a point event (opened == cleared == now) and return its id; None when it could not be written."""
+        ts = now.timestamp()
+        return self._alert_log_write(
+            "record an alert in",
+            "INSERT INTO alert_log (kind, source, key, severity, title, message, opened, cleared) "
+            "VALUES (?,?,?,?,?,?,?,?)", (kind, source, key, severity, title, message, ts, ts),
+        )
+
+    def _alert_log_write(self, what: str, sql: str, args: tuple) -> int | None:
+        """The alert log serves the investigator only: a failed write is one stderr line, never a lost Phase 1 alert."""
+        try:
+            cur = self._db.execute(sql, args)
+        except sqlite3.Error as e:
+            print(f"logwatch: could not {what} the alert log: {type(e).__name__}: {e}", file=sys.stderr)
+            return None
+        return int(cur.lastrowid) if cur.lastrowid else None
+
+    def alert_id(self, key: str) -> int | None:
+        try:
+            row = self._db.execute(
+                "SELECT id FROM alert_log WHERE key=? AND cleared IS NULL ORDER BY id DESC LIMIT 1", (key,)
+            ).fetchone()
+        except sqlite3.Error as e:
+            print(f"logwatch: could not read the alert log: {type(e).__name__}: {e}", file=sys.stderr)
+            return None
+        return row[0] if row else None
+
+    _ALERT_COLS = "id, kind, source, key, severity, title, message, opened, cleared"
+
+    @staticmethod
+    def _alert_record(row: tuple) -> AlertRecord:
+        cleared = datetime.fromtimestamp(row[8], timezone.utc) if row[8] is not None else None
+        return AlertRecord(*row[:7], datetime.fromtimestamp(row[7], timezone.utc), cleared)
+
+    def get_alert(self, id: int) -> AlertRecord | None:
+        row = self._db.execute(f"SELECT {self._ALERT_COLS} FROM alert_log WHERE id=?", (id,)).fetchone()
+        return self._alert_record(row) if row else None
+
+    def recent_alerts(self, since: datetime) -> list[AlertRecord]:
+        rows = self._db.execute(
+            f"SELECT {self._ALERT_COLS} FROM alert_log WHERE opened>=? ORDER BY opened, id", (since.timestamp(),)
+        )
+        return [self._alert_record(r) for r in rows]
+
+    def add_access_events(self, events: list[Event], now: datetime) -> None:
+        """Store Cloudflare Access events (already redacted) for the investigator's access_log_events tool."""
+        self._db.executemany(
+            "INSERT INTO access_events (ts, app, action, address, country) VALUES (?,?,?,?,?)",
+            [((e.ts or now).timestamp(), *(redact(str(e.fields.get(k, "-"))) for k in ("app", "action", "ip", "country")))
+             for e in events],
+        )
+
+    def access_events(self, since: datetime, until: datetime, limit: int | None = None) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT ts, app, action, address, country FROM access_events WHERE ts>=? AND ts<=? ORDER BY ts, id LIMIT ?",
+            (since.timestamp(), until.timestamp(), -1 if limit is None else limit),
+        )
+        return [{"time": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"), "app": app,
+                 "action": action, "address": addr, "country": country} for ts, app, action, addr, country in rows]
+
+    def prune_access_events(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM access_events WHERE ts<?", (before.timestamp(),))
+
+    def add_memory(self, inv_id: int, day: str, source: str, alert_kind: str, cause_category: str,
+                   confidence: str, outcome: str) -> None:
+        """Remember one investigation as enum values only. The CHECK constraints reject anything else."""
+        self._db.execute(
+            "INSERT OR REPLACE INTO investigation_memory "
+            "(inv_id, day, source, alert_kind, cause_category, confidence, outcome) VALUES (?,?,?,?,?,?,?)",
+            (inv_id, day, source, alert_kind, cause_category, confidence, outcome),
+        )
+
+    def memory_for(self, source: str, since_day: str) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT day, source, alert_kind, cause_category, confidence, outcome FROM investigation_memory "
+            "WHERE source=? AND day>=? ORDER BY day, inv_id", (source, since_day),
+        )
+        keys = ("day", "source", "alert_kind", "cause_category", "confidence", "outcome")
+        return [dict(zip(keys, r)) for r in rows]
+
+    def prune_alert_log(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM alert_log WHERE opened<?", (before.timestamp(),))
 
     def open_alerts(self) -> list[tuple[str, str]]:
         return list(self._db.execute("SELECT key, severity FROM alerts ORDER BY key"))
@@ -215,35 +424,140 @@ class State:
             self._db.execute("DELETE FROM remainder WHERE id<=?", (rows[-1][0],))
         return out
 
-    # investigations: one row per request; a signature is requested at most once per cool-down
-    def request_investigation(
-        self, signature: str, kind: str, source: str, title: str, payload: dict, now: datetime,
-        cooldown_s: int, status: str = "pending",
-    ) -> int | None:
-        """Insert a request unless the signature has a row younger than the cool-down, whatever its status."""
-        recent = self._db.execute(
-            "SELECT 1 FROM investigations WHERE signature=? AND requested>?",
-            (signature, now.timestamp() - cooldown_s),
-        ).fetchone()
-        if recent:
-            return None
-        finished = None if status == "pending" else now.timestamp()
-        return self._db.execute(
-            "INSERT INTO investigations (signature, kind, source, title, payload, requested, finished, status) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (signature, kind, source, title, json.dumps(payload), now.timestamp(), finished, status),
-        ).lastrowid
+    def _migrate(self) -> None:
+        """Bring an investigations table from the first investigator up to the queue schema, once.
 
-    def add_manual_investigation(self, signature: str, source: str, title: str, payload: dict, now: datetime) -> int:
-        """Insert a request the owner made by hand. The cool-down does not apply; the caps still do.
-
-        Kind manual is never picked up by the service loop (it asks for tier1, finding, or cluster).
+        The whole migration runs in one write transaction (user_version is the marker), so two processes opening
+        an old database at once cannot both add a column or rewrite rows twice.
         """
+        if self._db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            ver = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if ver < 1:
+                have = {r[1] for r in self._db.execute("PRAGMA table_info(investigations)")}
+                for name, decl in _INV_ADDED:
+                    if name not in have:
+                        self._db.execute(f"ALTER TABLE investigations ADD COLUMN {name} {decl}")
+                self._db.execute("UPDATE investigations SET status='queued' WHERE status='pending'")
+                self._db.execute("UPDATE investigations SET outcome='complete' WHERE status='done' AND outcome=''")
+                self._db.execute(
+                    "UPDATE investigations SET reason=substr(status, 9), status='skipped' WHERE status LIKE 'skipped:%'"
+                )
+                self._db.execute(
+                    "UPDATE investigations SET reason=substr(status, 9), status='failed' WHERE status LIKE 'no_note:%'"
+                )
+                self._db.execute("CREATE INDEX IF NOT EXISTS investigations_status ON investigations (status, requested)")
+            if ver < 2:
+                if "cost_usd" not in {r[1] for r in self._db.execute("PRAGMA table_info(usage)")}:
+                    self._db.execute("ALTER TABLE usage ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0")
+            if ver < 3:
+                for ddl in _V3_DDL:
+                    self._db.execute(ddl)
+            if ver < _SCHEMA_VERSION:
+                self._db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
+    # investigations: one row per request
+    def add_investigation(
+        self, signature: str, kind: str, source: str, title: str, payload: dict, now: datetime, *,
+        status: str, reason: str = "", alert_id: int | None = None, retry_of: int | None = None,
+    ) -> int:
+        finished = None if status in ("queued", "running") else now.timestamp()
+        return int(self._db.execute(
+            "INSERT INTO investigations (signature, kind, source, title, payload, requested, finished, status, "
+            "reason, alert_id, retry_of) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (signature, kind, source, title, json.dumps(payload), now.timestamp(), finished, status, reason,
+             alert_id, retry_of),
+        ).lastrowid)
+
+    def active_for_source(self, source: str, since: datetime) -> Investigation | None:
+        """The newest queued, running, or done row for a source requested since `since`."""
+        row = self._db.execute(
+            f"SELECT {_INV_COLS} FROM investigations WHERE source=? AND requested>=? "
+            "AND status IN ('queued','running','done') ORDER BY id DESC LIMIT 1", (source, since.timestamp()),
+        ).fetchone()
+        return _investigation(row) if row else None
+
+    def ran_for_signature(self, signature: str, since: datetime) -> bool:
+        """True when a row for the signature requested since `since` reached running, done, or failed."""
         return self._db.execute(
-            "INSERT INTO investigations (signature, kind, source, title, payload, requested, status) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (signature, "manual", source, title, json.dumps(payload), now.timestamp(), "pending"),
-        ).lastrowid
+            "SELECT 1 FROM investigations WHERE signature=? AND requested>=? "
+            "AND status IN ('running','done','failed') LIMIT 1", (signature, since.timestamp()),
+        ).fetchone() is not None
+
+    def started_since(self, since: datetime) -> int:
+        return int(self._db.execute(
+            "SELECT COUNT(*) FROM investigations WHERE started>=?", (since.timestamp(),)
+        ).fetchone()[0])
+
+    def queued(self) -> list[Investigation]:
+        rows = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE status='queued' ORDER BY id")
+        return [_investigation(r) for r in rows]
+
+    def running(self) -> list[Investigation]:
+        rows = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE status='running' ORDER BY id")
+        return [_investigation(r) for r in rows]
+
+    def claim(self, id: int, run_token: str, owner: str, deadline: datetime, now: datetime) -> bool:
+        """Atomically move a queued row to running unless any row is already running (one statement)."""
+        cur = self._db.execute(
+            "UPDATE investigations SET status='running', run_token=?, owner=?, started=?, deadline=? "
+            "WHERE id=? AND status='queued' AND NOT EXISTS (SELECT 1 FROM investigations WHERE status='running')",
+            (run_token, owner, now.timestamp(), deadline.timestamp(), id),
+        )
+        return cur.rowcount == 1
+
+    def set_pid(self, id: int, run_token: str, pid: int) -> None:
+        self._db.execute(
+            "UPDATE investigations SET pid=? WHERE id=? AND status='running' AND run_token=?", (pid, id, run_token)
+        )
+
+    def finish(
+        self, id: int, run_token: str, *, status: str, reason: str, outcome: str, now: datetime,
+        verdict: dict | None = None, report_path: str = "", transcript_path: str = "",
+        input_tokens: int = 0, output_tokens: int = 0, cost_usd: float = 0.0,
+    ) -> bool:
+        """Compare-and-set: only the row's current run token, while it is still running, may finish it."""
+        cur = self._db.execute(
+            "UPDATE investigations SET status=?, reason=?, outcome=?, finished=?, verdict=?, report_path=?, "
+            "transcript_path=?, input_tokens=?, output_tokens=?, cost_usd=? "
+            "WHERE id=? AND status='running' AND run_token=?",
+            (status, reason, outcome, now.timestamp(), json.dumps(verdict) if verdict is not None else None,
+             report_path, transcript_path, input_tokens, output_tokens, cost_usd, id, run_token),
+        )
+        return cur.rowcount == 1
+
+    def fail(self, id: int, reason: str, now: datetime, transcript_path: str = "") -> None:
+        """Supervisor and crash recovery: fail a queued or running row without its token (fences the worker out).
+
+        transcript_path: the transcript a stopped worker left, recorded when given.
+        """
+        self._db.execute(
+            "UPDATE investigations SET status='failed', reason=?, finished=?, "
+            "transcript_path=CASE WHEN ?='' THEN transcript_path ELSE ? END "
+            "WHERE id=? AND status IN ('queued','running')",
+            (reason, now.timestamp(), transcript_path, transcript_path, id),
+        )
+
+    def set_status(self, id: int, status: str, reason: str, now: datetime) -> None:
+        """Move a queued row to a final status (skipped when stale)."""
+        self._db.execute(
+            "UPDATE investigations SET status=?, reason=?, finished=? WHERE id=? AND status='queued'",
+            (status, reason, now.timestamp(), id),
+        )
+
+    def list_investigations(self, since: datetime, status: str | None = None) -> list[Investigation]:
+        sql = f"SELECT {_INV_COLS} FROM investigations WHERE requested>=?"
+        args: list = [since.timestamp()]
+        if status is not None:
+            sql += " AND status=?"
+            args.append(status)
+        return [_investigation(r) for r in self._db.execute(sql + " ORDER BY id", args)]
 
     def cluster_investigation_payload(self, cluster_id: str) -> dict | None:
         """The payload of the newest queued investigation of a cluster: its template, count, and kept samples."""
@@ -253,37 +567,19 @@ class State:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def pending_investigations(self, kinds: tuple[str, ...]) -> list[Investigation]:
-        marks = ",".join("?" * len(kinds))
-        rows = self._db.execute(
-            f"SELECT {_INV_COLS} FROM investigations WHERE status='pending' AND kind IN ({marks}) ORDER BY id", kinds
-        )
-        return [_investigation(r) for r in rows]
+    def has_retry(self, id: int) -> bool:
+        """Whether a retry row already points at this one (requeueing is once, whoever sees the death)."""
+        return self._db.execute("SELECT 1 FROM investigations WHERE retry_of=? LIMIT 1", (id,)).fetchone() is not None
 
     def get_investigation(self, id: int) -> Investigation | None:
         row = self._db.execute(f"SELECT {_INV_COLS} FROM investigations WHERE id=?", (id,)).fetchone()
         return _investigation(row) if row else None
 
-    def start_investigation(self, id: int, now: datetime) -> None:
-        self._db.execute("UPDATE investigations SET started=? WHERE id=?", (now.timestamp(), id))
-
-    def finish_investigation(
-        self, id: int, status: str, now: datetime, note: dict | None = None, input_tokens: int = 0, output_tokens: int = 0
-    ) -> None:
-        self._db.execute(
-            "UPDATE investigations SET status=?, finished=?, note=?, input_tokens=?, output_tokens=? WHERE id=?",
-            (status, now.timestamp(), json.dumps(note) if note is not None else None, input_tokens, output_tokens, id),
-        )
-
-    def investigations_started(self, since: datetime) -> int:
-        return self._db.execute(
-            "SELECT COUNT(*) FROM investigations WHERE started>=?", (since.timestamp(),)
-        ).fetchone()[0]
-
-    def investigations_finished(self, since: datetime) -> list[Investigation]:
+    def finished_since(self, since: datetime) -> list[Investigation]:
+        """Rows that reached a final status (done, failed, skipped) since a time, oldest first."""
         rows = self._db.execute(
-            f"SELECT {_INV_COLS} FROM investigations WHERE status!='pending' AND finished>=? ORDER BY id",
-            (since.timestamp(),),
+            f"SELECT {_INV_COLS} FROM investigations WHERE status NOT IN ('queued','running') AND finished>=? "
+            "ORDER BY id", (since.timestamp(),),
         )
         return [_investigation(r) for r in rows]
 
@@ -318,17 +614,24 @@ class State:
         self._db.execute("DELETE FROM cluster_history WHERE day<?", (before_day,))
 
     # token usage, one row per model call
-    def add_usage(self, now: datetime, purpose: str, model: str, usage: dict, audit: str) -> None:
+    def add_usage(
+        self, now: datetime, purpose: str, model: str, usage: dict, audit: str, *, cost_usd: float = 0.0,
+    ) -> None:
         def n(key: str) -> int:
-            v = usage.get(key) if isinstance(usage, dict) else None
-            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+            return token_count(usage, key)
 
         self._db.execute(
-            "INSERT INTO usage (ts, purpose, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, audit) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO usage (ts, purpose, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, audit, cost_usd) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (now.timestamp(), purpose, model, n("input_tokens"), n("output_tokens"),
-             n("cache_read_input_tokens"), n("cache_creation_input_tokens"), audit),
+             n("cache_read_input_tokens"), n("cache_creation_input_tokens"), audit, float(cost_usd)),
         )
+
+    def spend_usd(self, purpose: str, since: datetime) -> float:
+        """Estimated dollars spent on a purpose since a time."""
+        return float(self._db.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM usage WHERE purpose=? AND ts>=?", (purpose, since.timestamp()),
+        ).fetchone()[0])
 
     def usage_totals(self, purpose: str, since: datetime) -> tuple[int, int]:
         """(input tokens including cache reads and writes, output tokens) since a time."""

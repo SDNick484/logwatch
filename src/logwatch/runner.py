@@ -20,8 +20,9 @@ from .cloudflare import fetch_access_events
 from .cluster import Cluster, cluster
 from .config import Config, ConfigError
 from .events import Event
-from .investigate import InvestigatorDeps, enabled as investigator_enabled, request_cluster, request_finding, run_clusters, run_pending
-from .llm import AnthropicClient, AnthropicToolClient, Classification, LLMClient, classify
+from .intake import cluster_trigger, finding_trigger, trigger
+from .investigate import InvestigatorDeps, enabled as investigator_enabled
+from .llm import AnthropicClient, Classification, LLMClient, classify
 from .notify import HomeAssistantNotifier, Notifier, enqueue, flush
 from .parse import parse_line
 from .report import SUSPICIOUS_RULE, render_digest, summarize
@@ -30,6 +31,7 @@ from .services import OpenRCProbe, ServiceProbe, tier1_cycle
 from .state import State
 from .tail import read_new
 from .unwatched import UPDATE_HINT, Unwatched, find_unwatched
+from .supervisor import Supervisor
 
 CfFetch = Callable[[datetime], list[Event]]
 Scan = Callable[[], Unwatched]
@@ -65,13 +67,18 @@ def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, c
             newest = max((e.ts for e in fetched if e.ts is not None), default=None)
             state.set_kv("cf:since", ((newest + timedelta(seconds=1)) if newest else now).isoformat())
             events += fetched
+            if investigator_enabled(config):
+                state.add_access_events(fetched, now)
 
     findings, remainder = rules.apply(events)
     state.add_findings(findings, now)
     for f in findings:
+        alert_id = None
         if f.severity == "high":
-            enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")
-            request_finding(config, state, f, now)
+            enqueue(state, f"{f.rule}: {f.subject}", f"{f.summary} (source: {f.source})", "high")  # the alert first
+            alert_id = state.log_alert("finding", f.source, f"finding:{f.rule}:{f.subject}", "high",
+                                       f"{f.rule}: {f.subject}", f.summary, now)
+        trigger(config, state, finding_trigger(f, alert_id), now)
     state.add_remainder(remainder)
     return remainder
 
@@ -122,17 +129,19 @@ def _investigate_clusters(
     config: Config, state: State, deps: InvestigatorDeps | None, clusters: list[Cluster],
     classifications: list[Classification] | None, now: datetime,
 ) -> None:
-    """High, non-benign clusters get an investigation; suspicious ones are recorded as skipped."""
+    """Non-benign clusters are triggered (queued, not run); intake applies the clusters_min_severity floor.
+
+    Suspicious ones (flagged by the model or by the instruction-like-text rule) are recorded as skipped.
+    """
     if deps is None or not investigator_enabled(config) or not classifications:
         return
     by_id = {c.cluster_id: c for c in classifications}
     for c in clusters:
         k = by_id.get(c.id)
-        if k is None or k.severity != "high" or k.category == "benign":
+        if k is None or k.category == "benign":
             continue
         flagged = deps.rules is not None and any(deps.rules.text_matches(SUSPICIOUS_RULE, t) for t in (c.template, *c.samples))
-        request_cluster(config, state, c, now, suspicious=k.suspicious_content or flagged)
-    run_clusters(config, state, deps, now)
+        trigger(config, state, cluster_trigger(c, k.severity, suspicious=k.suspicious_content or flagged), now)
 
 
 def _prune(config: Config, state: State, now: datetime) -> None:
@@ -140,6 +149,8 @@ def _prune(config: Config, state: State, now: datetime) -> None:
     state.prune_investigations(now - max(timedelta(days=30), timedelta(seconds=cooldown)))
     state.prune_cluster_history((now.date() - timedelta(days=30)).isoformat())
     state.prune_usage(now - timedelta(days=90))
+    state.prune_alert_log(now - timedelta(days=30))
+    state.prune_access_events(now - timedelta(days=7))
 
 
 def digest_cycle(
@@ -163,7 +174,7 @@ def digest_cycle(
     day = now.date().isoformat()
     _guard("recording cluster history", lambda: _record_history(state, clusters, classifications, day))
     _guard("investigating clusters", lambda: _investigate_clusters(config, state, investigator, clusters, classifications, now))
-    investigations = _guard("listing investigations", lambda: state.investigations_finished(since))
+    investigations = _guard("listing investigations", lambda: state.finished_since(since))
     spent = _guard("summing token usage", lambda: state.usage_summary(since))
 
     report_dir = Path(config.report_dir)
@@ -224,14 +235,9 @@ def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtim
     rules = RuleSet.load(Path(config.rules_path))
     investigator: InvestigatorDeps | None = None
     if config.investigator is not None and config.investigator.enabled:
-        inv_key = env.get(config.investigator.api_key_env)
-        if not inv_key:
-            print(
-                f"logwatch: {config.investigator.api_key_env} is not set; high alerts will ship without investigation notes",
-                file=sys.stderr,
-            )
-        tool_client = AnthropicToolClient(config.investigator.base_url, inv_key) if inv_key else None
-        investigator = InvestigatorDeps(client=tool_client, probe=probe, rules=rules)
+        # The service only queues: the worker process reads the key and calls the model. The rules are for
+        # intake (flagging clusters whose text addresses an AI reader).
+        investigator = InvestigatorDeps(client=None, probe=probe, rules=rules)
     return Runtime(
         probe=probe,
         notifier=HomeAssistantNotifier(config.notify.base_url, token, config.notify.service),
@@ -252,32 +258,62 @@ def _safe(what: str, fn: Callable[[], object]) -> None:
         traceback.print_exc()
 
 
-def run_forever(config: Config) -> None:
-    rt = build_runtime(config)
-    state = State(Path(config.state_dir) / "logwatch.db")
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+def make_supervisor(config: Config, config_path: str, state: State, env: Mapping[str, str] = os.environ) -> Supervisor | None:
+    """A supervisor when the investigator is enabled; None otherwise, and Phase 1 runs unchanged."""
+    if not investigator_enabled(config):
+        return None
+    return Supervisor(config, config_path, state, env)
 
-    last_tier1 = last_collect = last_digest_try = float("-inf")
-    while not stop.is_set():
-        mono = time.monotonic()
+
+class Service:
+    """The service loop's state and one pass of it. A pass never waits on an investigation."""
+
+    def __init__(self, config: Config, config_path: str, rt: Runtime, state: State, supervisor: Supervisor | None) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.rt = rt
+        self.state = state
+        self.supervisor = supervisor
+        self._last_tier1 = self._last_collect = self._last_digest_try = float("-inf")
+
+    def tick(self, mono: float) -> None:
+        config, state, rt = self.config, self.state, self.rt
         now = datetime.now(timezone.utc)
-        if mono - last_tier1 >= config.tier1_interval_s:
-            last_tier1 = mono
+        if mono - self._last_tier1 >= config.tier1_interval_s:
+            self._last_tier1 = mono
             _safe("tier1", lambda: tier1_cycle(config, state, rt.probe, now))
-        if mono - last_collect >= config.collect_interval_s:
-            last_collect = mono
+        if mono - self._last_collect >= config.collect_interval_s:
+            self._last_collect = mono
             _safe("collect", lambda: collect_cycle(config, state, rt.rules, now, rt.cf_fetch))
         local = datetime.now().astimezone()
         stored = state.get_kv("digest:last")
         due = digest_due(local, datetime.fromisoformat(stored) if stored else None, config.digest_time)
-        if due and mono - last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
-            last_digest_try = mono
+        if due and mono - self._last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
+            self._last_digest_try = mono
             _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan, rt.investigator))
         _safe("notify", lambda: flush(state, rt.notifier))
-        # After flush, so the alert is delivered before the model is called. One per pass;
-        # Tier 1 waits at most max_seconds while it runs.
-        _safe("investigate", lambda: run_pending(config, state, rt.investigator, datetime.now(timezone.utc)))
-        stop.wait(5)
-    state.close()
+        # After flush, so the alert is delivered before the model is called. The supervisor never blocks: the
+        # investigation runs in a child process it can always stop.
+        if self.supervisor is not None:
+            _safe("investigate", self.supervisor.tick)
+
+
+def run_forever(config: Config, config_path: str) -> None:
+    rt = build_runtime(config)
+    state = State(Path(config.state_dir) / "logwatch.db")
+    supervisor = make_supervisor(config, config_path, state)
+    service = Service(config, config_path, rt, state, supervisor)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+
+    if supervisor is not None:
+        _safe("recover", supervisor.recover)  # before the first pass
+    try:
+        while not stop.is_set():
+            service.tick(time.monotonic())
+            stop.wait(5)
+    finally:
+        if supervisor is not None:
+            _safe("shutdown", supervisor.shutdown)  # the child first, so a stop leaves no orphan
+        state.close()

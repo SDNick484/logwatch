@@ -254,7 +254,7 @@ CTR = Source("proxy", None, "proxy-ctr", (), None)
 
 
 def requested(state):
-    return [(i.signature, i.title) for i in state.pending_investigations(("tier1",))]
+    return [(i.signature, i.title) for i in state.queued() if i.kind == "tier1"]
 
 
 def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):
@@ -262,6 +262,8 @@ def test_crash_and_its_restart_loop_share_one_investigation(tmp_path):
     state, sent = run(tmp_path, replace(cfg(APP), investigator=ON), script, step_s=60)
     assert ("Restart loop: app", "high") in sent and ("Service down: app", "high") in sent
     assert requested(state) == [("tier1:app", "Service down: app")]
+    rows = [state.get_investigation(i) for i in (1, 2)]
+    assert [(r.status, r.reason) for r in rows] == [("queued", ""), ("skipped", "coalesced:1")]
 
 
 def test_container_down_and_named_oom_request_investigations(tmp_path):
@@ -281,3 +283,14 @@ def test_low_and_medium_alerts_request_nothing(tmp_path):
 def test_disabled_block_requests_nothing(tmp_path):
     state, _ = run(tmp_path, replace(cfg(APP), investigator=InvestigatorConfig(enabled=False)), [svc("crashed")])
     assert requested(state) == []
+
+
+def test_oom_kill_gets_alert_row(tmp_path):
+    state, _ = run(tmp_path, cfg(APP), [{"oom": ["app-svc"]}, {}])
+    rows = state.recent_alerts(T0 - timedelta(hours=1))
+    assert [(r.kind, r.source, r.severity) for r in rows] == [("oom_kill", "app", "high")]
+
+
+def test_oom_unknown_victim_no_alert_row(tmp_path):
+    state, _ = run(tmp_path, cfg(APP), [{"oom": ["*"]}, {}])
+    assert state.recent_alerts(T0 - timedelta(hours=1)) == []

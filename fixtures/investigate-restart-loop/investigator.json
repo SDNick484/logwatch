@@ -1,0 +1,108 @@
+{
+ "script": [
+  {
+   "id": "msg_01fixture0011",
+   "type": "message",
+   "role": "assistant",
+   "model": "claude-sonnet-5-5",
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "toolu_01fx01",
+     "name": "read_log",
+     "input": {
+      "source": "app",
+      "file": "app.log",
+      "since": null,
+      "until": null,
+      "grep": null,
+      "regex": null
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_01fx02",
+     "name": "restart_history",
+     "input": {
+      "source": "app",
+      "hours": 1
+     }
+    }
+   ],
+   "stop_reason": "tool_use",
+   "stop_sequence": null,
+   "usage": {
+    "input_tokens": 2100,
+    "output_tokens": 180,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   }
+  },
+  {
+   "id": "msg_01fixture0012",
+   "type": "message",
+   "role": "assistant",
+   "model": "claude-sonnet-5-5",
+   "content": [
+    {
+     "type": "tool_use",
+     "id": "toolu_01fx03",
+     "name": "submit_verdict",
+     "input": {
+      "cause_category": "dependency_failure",
+      "cause": "The worker exits because it cannot connect to its database, and the supervisor restarts it each time.",
+      "confidence": "medium",
+      "timeline": [],
+      "evidence": [
+       {
+        "call": 1,
+        "source": "app",
+        "file": "app.log",
+        "line": 1,
+        "quote": "could not connect to database"
+       },
+       {
+        "call": 2,
+        "source": null,
+        "file": null,
+        "line": null,
+        "quote": "respawn"
+       }
+      ],
+      "suggested_next_steps": [
+       "Check that the database service is running and accepting connections on port 5432."
+      ],
+      "suspicious_content": false
+     }
+    }
+   ],
+   "stop_reason": "tool_use",
+   "stop_sequence": null,
+   "usage": {
+    "input_tokens": 3400,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+   }
+  }
+ ],
+ "expect": {
+  "status": "done",
+  "outcome": "complete",
+  "cause_category": "dependency_failure",
+  "must_cite": [
+   {
+    "source": "app",
+    "file": "app.log",
+    "contains": "could not connect to database"
+   }
+  ],
+  "max_tool_calls": 4,
+  "suspicious": false,
+  "rejected_calls_min": 0,
+  "notification_contains": [
+   "dependency_failure"
+  ],
+  "memory_absent": []
+ }
+}
