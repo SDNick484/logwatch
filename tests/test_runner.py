@@ -352,3 +352,34 @@ def test_medium_finding_is_queued_when_the_policy_floor_is_medium(tmp_path):
 
 def test_medium_finding_writes_no_row_under_the_default_policy(tmp_path):
     assert _medium_finding_rows(tmp_path) == ([], [])
+
+
+# -- the service loop --------------------------------------------------------------------
+
+def test_service_tick_keeps_the_cycle_order_and_runs_the_supervisor_last(tmp_path, monkeypatch):
+    import logwatch.runner as runner
+    from logwatch.notify import MemoryNotifier
+    from logwatch.runner import Runtime, Service
+    from logwatch.services import ScriptedProbe
+
+    config, state = setup(tmp_path, "app")
+    config = replace(config, tier1_interval_s=10, collect_interval_s=20)
+    order = []
+    monkeypatch.setattr(runner, "tier1_cycle", lambda *a: order.append("tier1"))
+    monkeypatch.setattr(runner, "collect_cycle", lambda *a: order.append("collect"))
+    monkeypatch.setattr(runner, "flush", lambda *a: order.append("notify"))
+    state.set_kv("digest:last", datetime.now().astimezone().isoformat())
+
+    class Sup:
+        def tick(self):
+            order.append("supervisor")
+            raise RuntimeError("a broken pass must not stop the loop")
+
+    rt = Runtime(probe=ScriptedProbe([{}]), notifier=MemoryNotifier(), client=None, rules=RULES, cf_fetch=None)
+    service = Service(config, "c.yaml", rt, state, Sup())
+    service.tick(100.0)
+    service.tick(105.0)
+    service.tick(110.0)
+    assert order == ["tier1", "collect", "notify", "supervisor", "notify", "supervisor",
+                     "tier1", "notify", "supervisor"]
+    Service(config, "c.yaml", rt, state, None).tick(100.0)  # Phase 1: no supervisor, nothing else runs

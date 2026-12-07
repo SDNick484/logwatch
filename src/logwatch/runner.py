@@ -31,7 +31,7 @@ from .services import OpenRCProbe, ServiceProbe, tier1_cycle
 from .state import State
 from .tail import read_new
 from .unwatched import UPDATE_HINT, Unwatched, find_unwatched
-from .worker import run_next_in_process
+from .supervisor import Supervisor
 
 CfFetch = Callable[[datetime], list[Event]]
 Scan = Callable[[], Unwatched]
@@ -260,33 +260,62 @@ def _safe(what: str, fn: Callable[[], object]) -> None:
         traceback.print_exc()
 
 
-def run_forever(config: Config) -> None:
-    rt = build_runtime(config)
-    state = State(Path(config.state_dir) / "logwatch.db")
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+def make_supervisor(config: Config, config_path: str, state: State, env: Mapping[str, str] = os.environ) -> Supervisor | None:
+    """A supervisor when the investigator is enabled; None otherwise, and Phase 1 runs unchanged."""
+    if not investigator_enabled(config):
+        return None
+    return Supervisor(config, config_path, state, env)
 
-    last_tier1 = last_collect = last_digest_try = float("-inf")
-    while not stop.is_set():
-        mono = time.monotonic()
+
+class Service:
+    """The service loop's state and one pass of it. A pass never waits on an investigation."""
+
+    def __init__(self, config: Config, config_path: str, rt: Runtime, state: State, supervisor: Supervisor | None) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.rt = rt
+        self.state = state
+        self.supervisor = supervisor
+        self._last_tier1 = self._last_collect = self._last_digest_try = float("-inf")
+
+    def tick(self, mono: float) -> None:
+        config, state, rt = self.config, self.state, self.rt
         now = datetime.now(timezone.utc)
-        if mono - last_tier1 >= config.tier1_interval_s:
-            last_tier1 = mono
+        if mono - self._last_tier1 >= config.tier1_interval_s:
+            self._last_tier1 = mono
             _safe("tier1", lambda: tier1_cycle(config, state, rt.probe, now))
-        if mono - last_collect >= config.collect_interval_s:
-            last_collect = mono
+        if mono - self._last_collect >= config.collect_interval_s:
+            self._last_collect = mono
             _safe("collect", lambda: collect_cycle(config, state, rt.rules, now, rt.cf_fetch))
         local = datetime.now().astimezone()
         stored = state.get_kv("digest:last")
         due = digest_due(local, datetime.fromisoformat(stored) if stored else None, config.digest_time)
-        if due and mono - last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
-            last_digest_try = mono
+        if due and mono - self._last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
+            self._last_digest_try = mono
             _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan, rt.investigator))
         _safe("notify", lambda: flush(state, rt.notifier))
-        # After flush, so the alert is delivered before the model is called. One per pass, in process
-        # until the supervisor runs it as a child (Task 11); Tier 1 waits at most max_seconds while it runs.
-        utc = lambda: datetime.now(timezone.utc)  # noqa: E731
-        _safe("investigate", lambda: run_next_in_process(config, state, rt.investigator, utc(), utc))
-        stop.wait(5)
-    state.close()
+        # After flush, so the alert is delivered before the model is called. The supervisor never blocks: the
+        # investigation runs in a child process it can always stop.
+        if self.supervisor is not None:
+            _safe("investigate", self.supervisor.tick)
+
+
+def run_forever(config: Config, config_path: str) -> None:
+    rt = build_runtime(config)
+    state = State(Path(config.state_dir) / "logwatch.db")
+    supervisor = make_supervisor(config, config_path, state)
+    service = Service(config, config_path, rt, state, supervisor)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+
+    if supervisor is not None:
+        _safe("recover", supervisor.recover)  # before the first pass
+    try:
+        while not stop.is_set():
+            service.tick(time.monotonic())
+            stop.wait(5)
+    finally:
+        if supervisor is not None:
+            _safe("shutdown", supervisor.shutdown)  # the child first, so a stop leaves no orphan
+        state.close()

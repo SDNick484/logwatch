@@ -13,12 +13,18 @@ class FakeMessagesServer:
     """Context manager. POST /v1/messages answers script[0], script[1], ... in order.
 
     With hang=True every request is read and then never answered until the server stops.
+    With trickle=True every request gets its headers and then one body byte every 0.2 s, never finishing:
+    a call that a client's read timeout never ends (only killing the client does).
+    A script entry may be a callable of the request body (it runs in the request's thread, so it may wait);
+    it returns the reply. `responder`, when set, answers every request the script does not.
     `requests` keeps (headers, body) of every request, body decoded from JSON.
     """
 
-    def __init__(self, script: list[dict] | None = None, hang: bool = False):
+    def __init__(self, script: list | None = None, hang: bool = False, trickle: bool = False, responder=None):
         self.script = list(script or [])
         self.hang = hang
+        self.trickle = trickle
+        self.responder = responder
         self.requests: list[tuple[dict[str, str], dict]] = []
         self._lock = threading.Lock()
         self._release = threading.Event()
@@ -59,6 +65,22 @@ class FakeMessagesServer:
                 if fake.hang:
                     fake._release.wait()
                     return
+                if fake.trickle:
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", "1000000")
+                    self.end_headers()
+                    try:
+                        while not fake._release.wait(0.2):
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                    except OSError:
+                        pass  # the client went away (killed)
+                    return
+                if reply is None and fake.responder is not None:
+                    reply = fake.responder
+                if callable(reply):
+                    reply = reply(body)
                 if reply is None:
                     reply = {"content": [{"type": "text", "text": "out of script"}], "stop_reason": "end_turn",
                              "usage": {"input_tokens": 1, "output_tokens": 1}}

@@ -28,7 +28,7 @@ from pathlib import Path
 import httpx
 
 from .cloudflare import fetch_access_events
-from .config import Config, LLMConfig, LogFile, NotifyConfig, Source
+from .config import Config, InvestigatorConfig, LLMConfig, LogFile, NotifyConfig, Source
 from .notify import MemoryNotifier, flush
 from .rules import RuleSet
 from .runner import collect_cycle, digest_cycle
@@ -75,8 +75,12 @@ def _access_fetch(spec: list[dict]):
     return lambda since: fetch_access_events(_ACCOUNT, "fixture-token", since, client)
 
 
-def replay(fixture_dir: Path, rules_path: Path) -> list[str]:
-    """Run the fixture. Returns a list of mismatches; empty means it behaved as expected."""
+def replay(fixture_dir: Path, rules_path: Path, investigator: InvestigatorConfig | None = None) -> list[str]:
+    """Run the fixture. Returns a list of mismatches; empty means it behaved as expected.
+
+    investigator: an investigator block for the config (absent by default). With it absent or disabled,
+    Phase 1 must replay exactly as before.
+    """
     spec = json.loads((Path(fixture_dir) / "fixture.json").read_text())
     expected = spec.get("expected", {})
     step_s = int(spec.get("advance_s", 120))
@@ -101,6 +105,7 @@ def replay(fixture_dir: Path, rules_path: Path) -> list[str]:
             rules_path=str(rules_path),
             llm=LLMConfig(spec.get("llm") is not None, "http://fixture.invalid", "fixture-model", "UNUSED"),
             notify=NotifyConfig("http://fixture.invalid", "UNUSED", "fixture"),
+            investigator=investigator,
         )
         state = State(root / "state" / "replay.db")
         rules = RuleSet.load(Path(rules_path))

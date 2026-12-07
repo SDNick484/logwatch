@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, TextIO
 
 from .config import Config, ConfigError, load_config
-from .controls import PURPOSE, call_cost_usd, kill_switch_set, spend_reason
+from .controls import PURPOSE, budget_reason, call_cost_usd, kill_switch_set, spend_reason
 from .investigate import MAX_QUESTION, SYSTEM_PROMPT, InvestigatorDeps, enabled, first_message, flags
 from .llm import AnthropicToolClient, LoopLimits, LoopOutcome, run_tool_loop
 from .notify import enqueue
@@ -139,7 +139,8 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
     report_path = Path(config.report_dir) / "investigations" / f"{start.date().isoformat()}-inv-{inv.id}.md"
     outbound = Outbound(ic.max_tool_result_chars, flags(deps.rules))
     known = {}
-    if inv.kind == "cluster" and isinstance(inv.payload.get("cluster_id"), str):
+    is_cluster = inv.kind == "cluster" or (inv.kind == "retry" and inv.payload.get("alert_kind") == "cluster")
+    if is_cluster and isinstance(inv.payload.get("cluster_id"), str):
         known[inv.payload["cluster_id"]] = (inv.source, str(inv.payload.get("template", "")))
     ctx = ToolContext(config, state, deps.probe, start, outbound, known, ic.context_bytes, deps.windows, inv.alert_id)
     records: list[CallRecord] = []
@@ -295,33 +296,44 @@ def claim(state: State, inv: Investigation, owner: str, max_seconds: int, now: d
     return None
 
 
+def next_queued(config: Config, state: State, now: datetime) -> Investigation | None:
+    """The oldest queued row that may start now. Shared by the supervisor and run_next_in_process.
+
+    On the way, queued rows older than 30 minutes become skipped/stale, and rows the budget no longer
+    allows become skipped/budget or skipped/max_per_day (checked before claiming: a row is claimed only
+    when one more run fits). The caller checks the kill switch first, so a set switch keeps the queue.
+    """
+    for inv in state.queued():
+        if now - inv.requested > STALE_AFTER:
+            state.set_status(inv.id, "skipped", "stale", now)
+            continue
+        if budget_reason(config, state, now) is not None:
+            why = "budget" if spend_reason(config, state, now) is not None else "max_per_day"
+            state.set_status(inv.id, "skipped", why, now)
+            continue
+        return inv
+    return None
+
+
 def run_next_in_process(config: Config, state: State, deps: InvestigatorDeps | None, now: datetime,
                         utcnow: Callable[[], datetime] | None = None) -> RunResult | None:
-    """One pass of the service's bridge until the supervisor runs workers as child processes (Task 11).
+    """Claim the oldest queued row (owner "service") and run it in this process.
 
-    Marks queued rows older than 30 minutes skipped/stale, and rows the budget no longer allows skipped,
-    then claims the oldest queued row (owner "service") and runs it here. Nothing is claimed while another
-    row runs or while the kill switch is set (the queue is kept: removing the kill file resumes it).
+    The service and `logwatch once investigate` run workers as child processes through the supervisor;
+    this in-process path remains for tests of the conversation, with the same queue rules (next_queued).
+    Nothing is claimed while another row runs or while the kill switch is set.
     """
     if deps is None or not enabled(config) or kill_switch_set(config) or state.running():
         return None
     ic = config.investigator
     assert ic is not None
-    for inv in state.queued():
-        if now - inv.requested > STALE_AFTER:
-            state.set_status(inv.id, "skipped", "stale", now)
-            continue
-        if spend_reason(config, state, now) is not None:
-            state.set_status(inv.id, "skipped", "budget", now)
-            continue
-        if state.started_since(now - timedelta(hours=24)) >= ic.max_per_day:
-            state.set_status(inv.id, "skipped", "max_per_day", now)
-            continue
-        token = claim(state, inv, "service", ic.max_seconds, now)
-        if token is None:
-            return None
-        return execute(config, state, deps, inv.id, token, now=utcnow or (lambda: now))
-    return None
+    inv = next_queued(config, state, now)
+    if inv is None:
+        return None
+    token = claim(state, inv, "service", ic.max_seconds, now)
+    if token is None:
+        return None
+    return execute(config, state, deps, inv.id, token, now=utcnow or (lambda: now))
 
 
 def main(argv: list[str], env: Mapping[str, str] = os.environ, stdin: TextIO | None = sys.stdin) -> int:

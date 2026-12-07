@@ -26,7 +26,8 @@ from .services import OpenRCProbe, tier1_cycle
 from .state import State
 from .suggest import render_config, suggest_sources
 from .update import run_update
-from .worker import claim, execute, run_next_in_process
+from .supervisor import run_queue
+from .worker import claim, execute
 from .worker import main as worker_main
 
 
@@ -112,14 +113,16 @@ def _once(cycle: str, path: str) -> int:
         print(f"digest written to {digest_cycle(config, state, rt.client, datetime.now().astimezone(), rt.scan, rt.investigator)}")
     else:
         flush(state, rt.notifier)  # alerts first, as in the service loop
-        if rt.investigator is None:
+        ran: list[int] = []
+        if not investigator_enabled(config):
             print("investigator is not enabled in this config")
-        ran = 0
-        utc = lambda: datetime.now(timezone.utc)  # noqa: E731
-        while (result := run_next_in_process(config, state, rt.investigator, utc(), utc)) is not None:
-            ran += 1
-            print(f"investigation: {result.status}" + (f"/{result.outcome}" if result.outcome else f": {result.reason}"))
-        print(f"{ran} queued investigations run")
+        else:
+            ran = run_queue(config, path, state)  # each in its own worker process, as the service runs them
+        for inv_id in ran:
+            row = state.get_investigation(inv_id)
+            if row is not None:
+                print(f"investigation: {row.status}" + (f"/{row.outcome}" if row.outcome else f": {row.reason}"))
+        print(f"{len(ran)} queued investigations run")
     delivered = flush(state, rt.notifier)
     print(f"{delivered} notifications delivered, {len(state.outbox_pending())} still queued, {len(state.open_alerts())} alerts open")
     state.close()
@@ -234,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "check-config":
             return _check_config(args.config)
         if args.command == "run":
-            run_forever(load_config(Path(args.config)))
+            run_forever(load_config(Path(args.config)), args.config)
             return 0
         if args.command == "investigate":
             return _investigate(args)
