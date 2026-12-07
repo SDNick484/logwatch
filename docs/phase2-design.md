@@ -1,6 +1,6 @@
 # Logwatch Phase 2: the investigator as a persistent, governed agent
 
-Status: DRAFT, awaiting approval. Date: 2026-12-06.
+Status: Approved 2026-12-06; implemented on claude/phase2-agent. Date: 2026-12-06.
 Baseline: `log_watcher_design.md` ("Phase 2: investigator agent", "Controls") and the investigator already
 merged in #11 and #12 (see `README.md` in this directory). This document is a delta against that code.
 
@@ -457,6 +457,65 @@ classification for the same incident.
 - Tools: `read_log` becomes a query against the log platform with the same argument validation (index and
   sourcetype names from an allowlist, never free query text), and redaction rules go through
   data-classification review.
+
+## Decisions taken during the build
+
+Where the build departed from or tightened this document:
+
+- `read_log` drops the oldest rows first to fit the Outbound size cap and reports `omitted_older`, so the
+  newest lines, where a crash is, always survive. The "200 lines, 500 characters, then the cap" order above
+  would have cut the newest lines.
+- `read_log` grep matches the text the model sees (redacted, secret-scanned, address stand-ins), never raw
+  text, so a match or no match cannot leak a redacted value. The model greps for `<ip-N>`.
+- The rotated `.1` file is opened with `O_NOFOLLOW|O_NONBLOCK` and must be a regular file. The main file is
+  opened with `O_NONBLOCK` and must be a regular file (declared symlinks are still followed). An unusable
+  `.1` sets `rotated_unreadable`.
+- A malformed API reply is re-sent once (the single nudge). A second malformed reply ends the run with a
+  fallback report.
+- After the tool budget is hit, the next non-verdict turn ends the run as `tool_budget`, with no extra
+  nudge turn.
+- Intake has a budget-only check (`spend_reason`: token caps and `daily_usd`) separate from `max_per_day`,
+  so `max_per_day` can never hide a spent dollar budget or re-send the budget notice.
+- Severity floors are decided by the policy for every finding and cluster. Call sites no longer pre-filter
+  to high.
+- Rows store `alert_kind` and `severity` in their payload (closed vocabularies), used for memory rows and
+  retries.
+- Access events are redacted before storage. The `investigation_memory` CHECK constraints also bound the
+  day format and the source and alert kind lengths.
+- The kill switch fails closed: a filesystem error reading the kill file counts as set. `daily_usd` and the
+  prices reject NaN and infinity.
+- The worker fails its own row (compare-and-set) on setup errors and on any unexpected exception. It stops
+  at the next boundary with reason `fenced` if its row was taken away. A run past its row deadline ends
+  `done` with outcome `budget_exhausted`.
+- `CallRecord` arguments are kept only for successful tool calls. Reports show refused calls as rejected and
+  never carry their raw arguments, and partial reports render grep as a length and strip links from
+  arguments.
+- `memory_row` takes `flagged`: any flagged run, including a partial outcome, writes no memory row.
+- CLI-owned rows are never requeued after an interruption, because their question is never stored.
+  Service-owned rows get one retry, both at recovery and when the supervisor finds a dead worker. A normal
+  service stop fails the running row as interrupted and requeues it once.
+- Worker identity for signalling compares the realpath of the config path and the run token from
+  `/proc/<pid>/cmdline`.
+- The CLI runs the worker as a child and enforces the deadline itself, so a drip-fed response never times
+  out inside the worker. It ignores SIGINT while stopping the child.
+- The live eval reserves Tier 2 spend before calling it and charges a failed replay its worst case. Tier 2
+  prices come from `--tier2-price-in` and `--tier2-price-out` (default Claude Haiku 5.5, 0.10 and 0.50 USD
+  per million tokens).
+
+## Known limitations
+
+- A single log line that matches `instruction-like-text` and lands in a source's 24-hour findings window
+  flags every later hand-run investigation of that source until it ages out. Those runs get low confidence,
+  a warning, and no memory row. This is fail-safe against poisoning, but an attacker chooses when memory
+  and confidence are lost for that source. Follow-up: flag only when flagged text is returned to the model
+  in that run.
+- The `instruction-like-text` rule in `rules/default.yaml` misses text that addresses an AI reader by role
+  ("NOTE to the assistant analysing this log ..."). Broadening it changes Phase 1 findings, so it is a
+  separate change with the Phase 1 fixtures reviewed.
+- Between reading `/proc/<pid>/cmdline` and signalling, a pid could be reused. `pidfd` would close that
+  window.
+- Costs are estimates from configured prices, and the hard cap is on the estimate. The Console spend limit
+  on the separate key is the backstop.
 
 ## What this teaches
 

@@ -17,9 +17,9 @@ llm:
   api_key_env: LOGWATCH_LLM_API_KEY     # name of the env var, never the key itself
 
 # Phase 2 investigator (optional; absent or enabled: false means off). On a high alert, a
-# stronger model with seven read-only tools writes a short root-cause note that follows the
-# alert as a second, low notification and appears in the next digest. Use its own key, with
-# its own spend limit. Defaults shown; see deploy/install.md for the cost arithmetic.
+# stronger model with read-only tools investigates in a supervised worker and writes a report
+# under <report_dir>/investigations. Use its own key, with its own spend limit. Every key is
+# shown with its default; see deploy/install.md to enable, stop, and roll back.
 # investigator:
 #   enabled: true
 #   base_url: https://api.anthropic.com
