@@ -1,15 +1,13 @@
 # Design documents
 
-The design and the Phase 1 build plan live in the "DevOps and RunOps" Claude project:
-
-- `claude/log-watcher-design.md`
-- `claude/log-watcher-plan-phase1.md`
+- [`log_watcher_design.md`](log_watcher_design.md): the design (rev 2), with host and deployment details made generic.
+- [`log_watcher_plan_phase1.md`](log_watcher_plan_phase1.md): the Phase 1 build plan.
 
 Decisions taken after the design draft:
 
 - Tier 2 model: `claude-haiku-5-5`. Phase 2 investigator model: `claude-sonnet-5-5`.
 - Model endpoint, model name, and the name of the key's environment variable are config per tier.
-- Phase 2 investigator (#9), built from the issue because the design document is not in this repository:
+- Phase 2 investigator (#9), built from the issue before the design document was copied into this repository:
   - Triggers: high Tier 1 alerts (service down, restart loop, container down, an OOM kill of a declared
     source), high rule findings, and clusters the Tier 2 model rated high and not benign. Medium and low
     alerts are never investigated. Clusters flagged as suspicious content are recorded as skipped.
