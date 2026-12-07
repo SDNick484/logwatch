@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import json
 import shlex
 import sqlite3
+import subprocess
 import sys
+import time
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import Config, ConfigError, load_config
@@ -17,18 +20,21 @@ from .rules import RuleSet
 from .controls import budget_reason
 from .intake import manual_trigger, trigger
 from .investigate import (
-    MAX_QUESTION, InvestigatorDeps, ManualError, check_question, check_target, enabled as investigator_enabled,
+    MAX_QUESTION, ManualError, _tty, alert_request, check_question, check_target, enabled as investigator_enabled,
     manual_request, render_cli, render_skipped,
 )
-from .llm import AnthropicToolClient
+from .report import NOTE_WARNING
+from .verdict import MAX_CAUSE, MAX_QUOTE, MAX_STEP, CallRecord
 from .runner import build_runtime, collect_cycle, digest_cycle, run_forever
-from .services import OpenRCProbe, tier1_cycle
-from .state import State
+from .services import tier1_cycle
+from .state import Investigation, State
 from .suggest import render_config, suggest_sources
 from .update import run_update
-from .supervisor import run_queue
-from .worker import claim, execute
+from .supervisor import run_queue, scrubbed_env, worker_argv
+from .worker import RunResult, claim
 from .worker import main as worker_main
+
+POLL_S = 0.1
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -62,9 +68,19 @@ def _parser() -> argparse.ArgumentParser:
     )
     i.add_argument("config")
     target = i.add_mutually_exclusive_group(required=True)
+    target.add_argument("--alert", metavar="ID", type=int, help="an alert id from the alert log or a notification")
     target.add_argument("--source", metavar="NAME", help="a source name from the config")
     target.add_argument("--cluster", metavar="ID", help="a cluster id from a digest, like c0123abcd")
     i.add_argument("--question", metavar="TEXT", help=f"what you want to know, at most {MAX_QUESTION} characters")
+    n = sub.add_parser("investigations", help="list or show recorded investigations")
+    nsub = n.add_subparsers(dest="action", required=True)
+    nl = nsub.add_parser("list", help="one line per investigation")
+    nl.add_argument("config")
+    nl.add_argument("--status", choices=["queued", "running", "done", "failed", "skipped"])
+    nl.add_argument("--days", type=int, default=7, help="how far back to look (default 7)")
+    ns = nsub.add_parser("show", help="one investigation in full")
+    ns.add_argument("config")
+    ns.add_argument("id", type=int)
     w = sub.add_parser("investigate-worker", help="internal: run one claimed investigation (started by the service or the CLI)")
     w.add_argument("config")
     w.add_argument("id")
@@ -129,34 +145,102 @@ def _once(cycle: str, path: str) -> int:
     return 0
 
 
-def build_manual_deps(config: Config, api_key: str) -> InvestigatorDeps:
-    """The investigator's dependencies for a hand-run request. The run queues its own notification in the outbox."""
-    assert config.investigator is not None
-    return InvestigatorDeps(
-        client=AnthropicToolClient(config.investigator.base_url, api_key),
-        probe=OpenRCProbe(docker_api_url=config.docker_api_url),
-        rules=RuleSet.load(Path(config.rules_path)),
+def _refuse_root(inner: list[str]) -> int:
+    # Before anything is opened: root would create the database's -wal and -shm files as root
+    # (the service then cannot open them) and would read logs with more rights than the service has.
+    print(
+        "logwatch: refusing to run investigate as root. Run it as the logwatch user with the service's "
+        "environment (the run_as_logwatch helper in deploy/install.md):\n"
+        f"  ( set -a; . /etc/conf.d/logwatch; set +a; su logwatch -s /bin/sh -c {shlex.quote(shlex.join(inner))} )",
+        file=sys.stderr,
     )
+    return 2
+
+
+def _spawn_child(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
+    return subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, close_fds=True)
+
+
+def _stop_child(proc: subprocess.Popen, grace_s: float) -> None:
+    """SIGTERM, wait the grace period, SIGKILL."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    end = time.monotonic() + grace_s
+    while proc.poll() is None and time.monotonic() < end:
+        time.sleep(POLL_S)
+    if proc.poll() is None:
+        proc.kill()
+        for _ in range(100):
+            if proc.poll() is not None:
+                break
+            time.sleep(POLL_S)
+
+
+def _run_child(config: Config, config_path: str, state: State, inv: Investigation, token: str, question: str | None) -> None:
+    """Run the worker for a claimed row as a child process and wait for it, enforcing the deadline here.
+
+    A drip-fed model response never times out inside the worker, so the CLI waits until the row's deadline
+    plus worker_grace_s, then stops the child and fails the row as timeout unless the worker finished it.
+    Ctrl-C stops the child the same way and re-raises.
+    """
+    ic = config.investigator
+    assert ic is not None
+    grace = float(ic.worker_grace_s)
+    row = state.get_investigation(inv.id)
+    deadline = row.deadline if row is not None and row.deadline is not None else datetime.now(timezone.utc) + timedelta(seconds=ic.max_seconds)
+    stop_at = deadline + timedelta(seconds=grace)
+    try:
+        proc = _spawn_child(worker_argv(config_path, inv.id, token), scrubbed_env(os.environ, ic.api_key_env))
+    except OSError as e:
+        state.fail(inv.id, f"error:{type(e).__name__}", datetime.now(timezone.utc))
+        return
+    try:
+        state.set_pid(inv.id, token, proc.pid)
+        try:
+            if proc.stdin is not None:
+                if question:
+                    proc.stdin.write(question.encode("utf-8"))
+                proc.stdin.close()
+        except OSError:
+            pass  # the worker already exited; its row says why
+        while proc.poll() is None:
+            if datetime.now(timezone.utc) >= stop_at:
+                _stop_child(proc, grace)
+                state.fail(inv.id, "timeout", datetime.now(timezone.utc))
+                return
+            time.sleep(POLL_S)
+        # A worker that died without finishing its row (killed from outside) leaves it running.
+        state.fail(inv.id, "interrupted", datetime.now(timezone.utc))
+    except BaseException:
+        _stop_child(proc, grace)
+        raise
+
+
+def _result_of(inv: Investigation) -> RunResult:
+    """What render_cli prints, rebuilt from the finished row and (for call details) its transcript."""
+    calls: list[CallRecord] = []
+    if inv.transcript_path:
+        try:
+            raw = json.loads(Path(inv.transcript_path).read_text()).get("calls") or []
+            calls = [CallRecord(int(c["call"]), str(c["name"]), c.get("args"), None)  # type: ignore[arg-type]
+                     for c in raw if isinstance(c, dict) and isinstance(c.get("call"), int)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            calls = []
+    return RunResult(inv.status, inv.reason, inv.outcome, inv.verdict, inv.report_path, inv.transcript_path,
+                     inv.input_tokens, inv.output_tokens, inv.cost_usd, calls)
 
 
 def _investigate(args: argparse.Namespace) -> int:
-    """Exit 0 when a verdict was produced (or the request was queued), 1 when the run ended without one, 2 on a usage or config error.
+    """Exit 0 when the run ended done/complete (or the request was queued), 1 for any other outcome, 2 on usage or config errors.
 
-    Until the CLI starts a worker process (Task 12) the run happens here: the request goes through intake as a
-    manual trigger, is claimed as owner "cli", and runs in this process. The question is passed in memory only.
+    The request goes through intake as a manual trigger and is claimed as owner "cli". The worker then runs as a
+    child process, with the question on its stdin only: it is never stored.
     """
     if os.geteuid() == 0:
-        # Before anything is opened: root would create the database's -wal and -shm files as root
-        # (the service then cannot open them) and would read logs with more rights than the service has.
-        inner = shlex.join(["/opt/logwatch/venv/bin/logwatch", "investigate", args.config,
-                            *(["--source", args.source] if args.source else ["--cluster", args.cluster])])
-        print(
-            "logwatch: refusing to run investigate as root. Run it as the logwatch user with the service's "
-            "environment (the run_as_logwatch helper in deploy/install.md):\n"
-            f"  ( set -a; . /etc/conf.d/logwatch; set +a; su logwatch -s /bin/sh -c {shlex.quote(inner)} )",
-            file=sys.stderr,
-        )
-        return 2
+        target = ["--alert", str(args.alert)] if args.alert is not None else (
+            ["--source", args.source] if args.source else ["--cluster", args.cluster])
+        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "investigate", args.config, *target])
     state = None
     inv_id = None
     try:
@@ -167,22 +251,26 @@ def _investigate(args: argparse.Namespace) -> int:
             return 2
         ic = config.investigator
         assert ic is not None
-        key = os.environ.get(ic.api_key_env)
-        if not key:
+        if not os.environ.get(ic.api_key_env):
             print(f"logwatch: environment variable {ic.api_key_env} is not set (investigator key)", file=sys.stderr)
             return 2
-        check_target(config, args.source, args.cluster)
-        deps = build_manual_deps(config, key)
+        if args.alert is None:
+            check_target(config, args.source, args.cluster)
         # A longer busy timeout than the service's: it may be writing while this runs. Every State
-        # call is its own short transaction, and none is open during the model call.
+        # call is its own short transaction, and none is open while the child runs.
         state = State(Path(config.state_dir) / "logwatch.db", busy_timeout_s=10.0)
         now = datetime.now(timezone.utc)
-        signature, source, title, payload, suspicious = manual_request(config, state, now, source=args.source, cluster=args.cluster)
+        suspicious = False
+        if args.alert is not None:
+            signature, source, title, payload = alert_request(state, args.alert)
+        else:
+            signature, source, title, payload, suspicious = manual_request(config, state, now, source=args.source, cluster=args.cluster)
         if args.question and state.running():
             # A queued row could only carry the question by storing it.
             print("logwatch: another investigation is running; try again", file=sys.stderr)
             return 2
-        res = trigger(config, state, replace(manual_trigger(signature, source, title, payload), suspicious=suspicious), now)
+        t = replace(manual_trigger(signature, source, title, payload), suspicious=suspicious, alert_id=args.alert)
+        res = trigger(config, state, t, now)
         if res.id is None:
             print(f"logwatch: could not record the request ({res.reason})", file=sys.stderr)
             return 1
@@ -201,7 +289,7 @@ def _investigate(args: argparse.Namespace) -> int:
             print(f"Investigation queued as #{inv.id}; the service will run it.")
             return 0
         inv_id = inv.id
-        result = execute(config, state, deps, inv.id, token, question=args.question)
+        _run_child(config, args.config, state, inv, token, args.question)
         inv = state.get_investigation(inv.id) or inv
     except ManualError as e:
         print(f"logwatch: {e}", file=sys.stderr)
@@ -213,7 +301,7 @@ def _investigate(args: argparse.Namespace) -> int:
                 state.fail(inv_id, "interrupted", datetime.now(timezone.utc))  # only while it is still running
                 row = state.get_investigation(inv_id)
                 if row is not None:
-                    recorded = f"recorded as {row.status}: {row.reason or row.outcome}"
+                    recorded = f"recorded as {_tty(row.status, 20)}: {_tty(row.reason or row.outcome, 60)}"
             except sqlite3.Error:
                 pass
         print(f"logwatch: interrupted; the request is {recorded}", file=sys.stderr)
@@ -224,8 +312,73 @@ def _investigate(args: argparse.Namespace) -> int:
     finally:
         if state is not None:
             state.close()
+    result = _result_of(inv)
     print(render_cli(inv, result))
-    return 0 if result.outcome == "complete" else 1
+    return 0 if (inv.status, inv.outcome) == ("done", "complete") else 1
+
+
+def _open_state(args: argparse.Namespace) -> tuple[Config, State]:
+    config = load_config(Path(args.config))
+    return config, State(Path(config.state_dir) / "logwatch.db", busy_timeout_s=10.0)
+
+
+def _investigations(args: argparse.Namespace) -> int:
+    """`investigations list|show`: read-only views of the audit trail. Every stored text goes through _tty."""
+    if os.geteuid() == 0:
+        tail = [args.config] + (["--status", args.status] if getattr(args, "status", None) else []) \
+            + (["--days", str(args.days)] if getattr(args, "days", None) is not None and args.action == "list" else []) \
+            + ([str(args.id)] if args.action == "show" else [])
+        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "investigations", args.action, *tail])
+    config, state = _open_state(args)
+    try:
+        if args.action == "list":
+            if args.days < 0:
+                print("logwatch: --days must not be negative", file=sys.stderr)
+                return 2
+            rows = state.list_investigations(datetime.now(timezone.utc) - timedelta(days=args.days), args.status)
+            for r in rows:
+                v = r.verdict or {}
+                print("  ".join([
+                    f"#{r.id}", r.requested.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%MZ"), _tty(r.kind, 12),
+                    _tty(r.source, 40), _tty(r.status, 10), _tty(r.reason or r.outcome or "-", 60),
+                    _tty(v.get("cause_category") or "-", 24), _tty(v.get("confidence") or "-", 8),
+                ]))
+            if not rows:
+                print("no investigations")
+            return 0
+        row = state.get_investigation(args.id)
+        if row is None:
+            print(f"logwatch: unknown investigation {args.id}", file=sys.stderr)
+            return 2
+        print(_show(row))
+        return 0
+    finally:
+        state.close()
+
+
+def _show(r: Investigation) -> str:
+    out = [
+        f"Investigation #{r.id}: {_tty(r.title, 120)}",
+        f"Kind: {_tty(r.kind, 12)}. Source: {_tty(r.source, 60)}. Signature: {_tty(r.signature, 120)}",
+        f"Requested: {r.requested.astimezone(timezone.utc).isoformat(timespec='seconds')}. Owner: {_tty(r.owner or '-', 20)}."
+        + (f" Alert: #{r.alert_id}." if r.alert_id is not None else "") + (f" Retry of: #{r.retry_of}." if r.retry_of is not None else ""),
+        f"Status: {_tty(r.status, 10)}" + (f", reason: {_tty(r.reason, 60)}" if r.reason else "")
+        + (f", outcome: {_tty(r.outcome, 30)}" if r.outcome else ""),
+        f"Tokens: {r.input_tokens} in, {r.output_tokens} out. Estimated cost: ${r.cost_usd:.4f}.",
+    ]
+    v = r.verdict
+    if v:
+        out.append(f"Category: {_tty(v.get('cause_category'), 30)}. Confidence: {_tty(v.get('confidence'), 10)}."
+                   + (f" Warning: {NOTE_WARNING}." if v.get("suspicious_content") else ""))
+        out.append(f"Cause: {_tty(v.get('cause'), MAX_CAUSE)}")
+        for e in v.get("evidence") or []:
+            if isinstance(e, dict):
+                out.append(f"  Evidence, call {_tty(e.get('call'), 6)}: \"{_tty(e.get('quote'), MAX_QUOTE)}\"")
+        for s in v.get("suggested_next_steps") or []:
+            out.append(f"  Next step: {_tty(s, MAX_STEP)}")
+    out.append(f"Report: {_tty(r.report_path or '-', 400)}")
+    out.append(f"Transcript: {_tty(r.transcript_path or '-', 400)}")
+    return "\n".join(out)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -241,6 +394,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "investigate":
             return _investigate(args)
+        if args.command == "investigations":
+            return _investigations(args)
         if args.command == "investigate-worker":
             return worker_main([args.config, args.id, args.run_token])
         if args.command == "once":

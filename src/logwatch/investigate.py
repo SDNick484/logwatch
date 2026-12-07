@@ -103,7 +103,8 @@ def first_message(config: Config, inv: Investigation, outbound: Outbound, questi
         **inv.payload,
     }
     text, _, _ = outbound(data)
-    what = "request" if inv.kind == "manual" else "alert"
+    by_hand = inv.kind == "manual" or (inv.kind == "retry" and inv.signature.startswith("manual:"))
+    what = "request" if by_hand else "alert"
     message = f"Investigate this {what}, then call submit_verdict.\n{text}"
     if question:
         # Trusted, but it is redacted like everything else and its angle brackets are escaped
@@ -191,6 +192,15 @@ def _cluster_request(state: State, cid: str) -> tuple[str, str, str, dict]:
         "samples": list(kept.get("samples") or []),
     }
     return f"manual:cluster:{cid}", source, f"Cluster {cid} in {source}", payload
+
+
+def alert_request(state: State, alert_id: int) -> tuple[str, str, str, dict]:
+    """(signature, source, title, payload) for a request about one logged alert. Raises ManualError."""
+    a = state.get_alert(alert_id)
+    if a is None:
+        raise ManualError(f"unknown alert {alert_id}")
+    payload = {"kind": a.kind, "source": a.source, "key": a.key, "title": a.title, "message": a.message}
+    return f"manual:alert:{a.id}", a.source, a.title, payload
 
 
 def manual_request(config: Config, state: State, now: datetime, *, source: str | None = None,

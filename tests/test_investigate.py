@@ -454,3 +454,14 @@ def test_max_seconds_is_a_partial_report(tmp_path):
     client = Script(resp(use("t1", "service_status", {"source": "app"})), verdict())
     result = run_next(config, state, deps(client, clock=lambda: next(ticks)))
     assert (result.outcome, result.reason) == ("budget_exhausted", "max_seconds") and len(client.bodies) == 1
+
+
+def test_a_retried_manual_request_is_not_called_an_alert(tmp_path):
+    from logwatch.investigate import first_message
+    from logwatch.state import Investigation
+    config, _ = setup(tmp_path)
+    from logwatch.tools import Outbound
+    for kind, sig, word in (("retry", "manual:alert:3", "request"), ("retry", "tier1:app", "alert"), ("manual", "manual:source:app", "request")):
+        inv = Investigation(1, sig, kind, "app", "T", {}, NOW, "queued")
+        msg = first_message(config, inv, Outbound(6000))
+        assert msg.startswith(f"Investigate this {word},")
