@@ -162,7 +162,7 @@ class Registry:
         tool = self._tools.get(name)
         try:
             if tool is None:
-                raise ToolError(f"unknown tool {name!r}")
+                raise ToolError("unknown tool")
             props = tool.definition["input_schema"]["properties"]
             if not isinstance(args, dict) or set(args) != set(props):
                 raise ToolError(f"{name} takes exactly these arguments: {', '.join(props)}")

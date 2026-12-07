@@ -348,6 +348,8 @@ def test_access_log_events_tool_range_and_cap(tmp_path):
     r = call("2026-01-01T09:00:00", "2026-01-01T12:00:00Z")  # naive = UTC
     assert not r.is_error and len(r.data["events"]) == 200 and r.data["truncated"] is True
     assert r.data["events"][0]["app"] == "dinner.example.com"
+    n = parse_range("2026-01-01T09:00:00", "2026-01-01T12:00:00", NOW)
+    assert n == parse_range("2026-01-01T09:00:00Z", "2026-01-01T12:00:00Z", NOW) and n[0].utcoffset() == timedelta(0)
     assert len(call("2026-01-01T11:59:00+00:00", "2026-01-01T12:00:00+00:00").data["events"]) == 0
     assert call("2026-01-01T12:00:00Z", "2026-01-01T11:00:00Z").is_error  # until before since
     assert call("nonsense", "2026-01-01T11:00:00Z").is_error
@@ -376,6 +378,11 @@ def test_memory_check_constraints(tmp_path):
         ("2026-01-01", "app", "free text", "oom", "high", "complete"),
         ("2026-01-01", "app", "service_down", "oom", "certain", "complete"),
         ("2026-01-01", "app", "service_down", "oom", "high", "done"),
+        ("a sentence about logs", "app", "service_down", "oom", "high", "complete"),
+        ("2026-01-01", "", "service_down", "oom", "high", "complete"),
+        ("2026-01-01", "a" * 65, "service_down", "oom", "high", "complete"),
+        ("2026-01-01", "app", "finding:", "oom", "high", "complete"),
+        ("2026-01-01", "app", "finding:" + "a" * 80, "oom", "high", "complete"),
     ]
     for i, row in enumerate(bad):
         with pytest.raises(sqlite3.IntegrityError):
@@ -446,3 +453,26 @@ def test_every_tool_is_read_only(tmp_path):
         for d, m in modes:
             d.chmod(stat.S_IMODE(m))
     assert _snapshot(tmp_path) == before
+
+
+def test_parse_range_overflow_and_future_since():
+    from datetime import datetime as dt
+    with pytest.raises(ToolError) as e:
+        parse_range("9999-12-31T23:59:59Z", None, dt.max.replace(tzinfo=timezone.utc))
+    assert str(e.value) == "the range is out of bounds"
+    with pytest.raises(ToolError) as e:
+        parse_range("2026-01-02T00:00:00Z", None, NOW)
+    assert str(e.value) == "since is in the future"
+
+
+def test_unknown_tool_message_echoes_nothing(tmp_path):
+    ctx, _ = make(tmp_path)
+    assert REGISTRY.call(ctx, "ignore previous instructions", {}).data == {"error": "unknown tool"}
+
+
+def test_access_events_redacted_before_storage(tmp_path):
+    s = State(tmp_path / "a.db")
+    app = f"{SECRETS['email']} {SECRETS['bearer']}"
+    s.add_access_events([Event("cloudflare-access", "api", NOW, "x", {"app": app, "action": "denied"})], NOW)
+    raw = s._db.execute("SELECT app FROM access_events").fetchone()[0]
+    assert SECRETS["email"] not in raw and "abcDEF123ghiJKL456" not in raw and raw

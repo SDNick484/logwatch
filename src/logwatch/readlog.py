@@ -49,17 +49,22 @@ def parse_range(since: Any, until: Any, now: datetime) -> tuple[datetime | None,
     lo, hi = _parse(since, "since"), _parse(until, "until")
     if lo is None and hi is None:
         return None, None
-    if hi is None:
-        hi = min(lo + MAX_RANGE, now)
-    if lo is None:
-        lo = hi - MAX_RANGE
-    if hi < lo:
-        raise ToolError("until is before since")
-    hi = min(hi, now)
-    floor = now - MAX_AGE
-    if hi < floor:
-        raise ToolError("the range is older than 7 days")
-    lo = max(lo, hi - MAX_RANGE, floor)
+    try:
+        if hi is None:
+            if lo > now:
+                raise ToolError("since is in the future")
+            hi = min(lo + MAX_RANGE, now)
+        if lo is None:
+            lo = hi - MAX_RANGE
+        if hi < lo:
+            raise ToolError("until is before since")
+        hi = min(hi, now)
+        floor = now - MAX_AGE
+        if hi < floor:
+            raise ToolError("the range is older than 7 days")
+        lo = max(lo, hi - MAX_RANGE, floor)
+    except OverflowError:
+        raise ToolError("the range is out of bounds") from None
     if hi < lo:
         raise ToolError("since is in the future")
     return lo, hi

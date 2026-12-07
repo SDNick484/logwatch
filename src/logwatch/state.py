@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .enums import CAUSE_CATEGORIES, CONFIDENCES, MEMORY_KINDS, OUTCOMES
 from .events import Event, Finding
+from .redact import redact
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursors (path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL);
@@ -47,6 +48,7 @@ def _in(values: tuple[str, ...]) -> str:
     return ", ".join(f"'{v}'" for v in values)
 
 
+# CHECK enums are frozen at table creation; changing an enum needs a table-rebuild migration.
 # schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
 _V3_DDL = (
     "CREATE TABLE IF NOT EXISTS access_events (id INTEGER PRIMARY KEY, ts REAL NOT NULL, app TEXT NOT NULL, "
@@ -54,10 +56,12 @@ _V3_DDL = (
     "CREATE INDEX IF NOT EXISTS access_events_ts ON access_events (ts)",
     # Memory is enum-only: no column can hold free text, and CHECK constraints enforce it.
     "CREATE TABLE IF NOT EXISTS investigation_memory ("
-    "inv_id INTEGER PRIMARY KEY, day TEXT NOT NULL, "
-    "source TEXT NOT NULL CHECK (source NOT GLOB '*[^A-Za-z0-9._-]*'), "
-    f"alert_kind TEXT NOT NULL CHECK (alert_kind IN ({_in(MEMORY_KINDS)}) OR "
-    "(alert_kind GLOB 'finding:*' AND alert_kind NOT GLOB '*[^A-Za-z0-9._:-]*')), "
+    "inv_id INTEGER PRIMARY KEY, "
+    "day TEXT NOT NULL CHECK (day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'), "
+    "source TEXT NOT NULL CHECK (source NOT GLOB '*[^A-Za-z0-9._-]*' AND length(source) BETWEEN 1 AND 64), "
+    f"alert_kind TEXT NOT NULL CHECK (length(alert_kind) <= 80 AND alert_kind <> 'finding:' AND "
+    f"(alert_kind IN ({_in(MEMORY_KINDS)}) OR "
+    "(alert_kind GLOB 'finding:*' AND alert_kind NOT GLOB '*[^A-Za-z0-9._:-]*'))), "
     f"cause_category TEXT NOT NULL CHECK (cause_category IN ({_in(CAUSE_CATEGORIES)})), "
     f"confidence TEXT NOT NULL CHECK (confidence IN ({_in(CONFIDENCES)})), "
     f"outcome TEXT NOT NULL CHECK (outcome IN ({_in(OUTCOMES)})))",
@@ -290,8 +294,8 @@ class State:
         """Store Cloudflare Access events (already redacted) for the investigator's access_log_events tool."""
         self._db.executemany(
             "INSERT INTO access_events (ts, app, action, address, country) VALUES (?,?,?,?,?)",
-            [((e.ts or now).timestamp(), e.fields.get("app", "-"), e.fields.get("action", "-"),
-              e.fields.get("ip", "-"), e.fields.get("country", "-")) for e in events],
+            [((e.ts or now).timestamp(), *(redact(str(e.fields.get(k, "-"))) for k in ("app", "action", "ip", "country")))
+             for e in events],
         )
 
     def access_events(self, since: datetime, until: datetime, limit: int | None = None) -> list[dict]:
