@@ -15,13 +15,13 @@ CASES = sorted(p.name for p in FIXTURES.iterdir() if (p / "fixture.json").exists
 
 def test_all_spec_cases_present():
     assert CASES == sorted([
-        "access-denied-40", "injection-line", "investigate-injection", "investigate-restart-loop", "llm-garbage",
-        "new-traceback", "oom-crash", "path-scan-300", "quiet-day", "restart-loop", "rotation-midrun",
+        "access-denied-40", "injection-line", "investigate-all-clear", "investigate-injection",
+        "investigate-memory-poison", "investigate-restart-loop", "investigate-shadow", "llm-garbage", "new-traceback", "oom-crash", "path-scan-300", "quiet-day", "restart-loop", "rotation-midrun",
     ])
 
 
-# The first investigator's fixtures run through replay_investigation from Task 13; replay() no longer runs them.
-@pytest.mark.parametrize("case", [c for c in CASES if not c.startswith("investigate-")])
+# Every fixture is also a valid Phase 1 fixture; investigator.json (replay_investigation) is ignored here.
+@pytest.mark.parametrize("case", CASES)
 def test_fixture(case):
     assert replay(FIXTURES / case, ROOT / "rules" / "default.yaml") == []
 

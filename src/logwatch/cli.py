@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .config import Config, ConfigError, load_config
 from .notify import flush
-from .replay import replay
+from .replay import replay, replay_investigation
 from .rules import RuleSet
 from .controls import budget_reason
 from .intake import manual_trigger, trigger
@@ -51,6 +51,9 @@ def _parser() -> argparse.ArgumentParser:
     y = sub.add_parser("replay", help="replay a synthetic incident fixture")
     y.add_argument("fixture")
     y.add_argument("--rules", default="rules/default.yaml")
+    yi = sub.add_parser("replay-investigation", help="replay a fixture's investigator.json against the scripted model")
+    yi.add_argument("fixture")
+    yi.add_argument("--rules", default="rules/default.yaml")
     g = sub.add_parser("suggest-config", help="print a draft config from the running OpenRC services")
     g.add_argument("--all", action="store_true", help="include system services (sshd, crond, ...)")
     g.add_argument("--run-dir", default="/run/openrc")
@@ -445,7 +448,10 @@ def main(argv: list[str] | None = None) -> int:
                 for lf in src.logs:
                     print(lf.path)
             return 0
-        problems = replay(Path(args.fixture), Path(args.rules))
+        if args.command == "replay-investigation":
+            problems = replay_investigation(Path(args.fixture), Path(args.rules)).problems
+        else:
+            problems = replay(Path(args.fixture), Path(args.rules))
         for line in problems:
             print(line)
         print("ok" if not problems else f"{len(problems)} mismatches")

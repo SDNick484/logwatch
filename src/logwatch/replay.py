@@ -15,13 +15,15 @@ A fixture is a directory with one `fixture.json`:
             probe: one ScriptedProbe cycle
   expected  {alerts?, open_alerts?, findings?, digest_contains?, digest_absent?, digest_severity?}
 
-The investigator is not run here; its fixtures replay through replay_investigation (Task 13).
+The investigator is not run here. Investigator expectations live in an `investigator.json` next to the
+fixture and replay through replay_investigation (see its docstring); replay() ignores that file.
 """
 from __future__ import annotations
 
 import json
 import os
 import tempfile
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,11 +31,15 @@ import httpx
 
 from .cloudflare import fetch_access_events
 from .config import Config, InvestigatorConfig, LLMConfig, LogFile, NotifyConfig, Source
+from .intake import manual_trigger, trigger
+from .investigate import InvestigatorDeps, manual_request
+from .llm import ToolClient
 from .notify import MemoryNotifier, flush
 from .rules import RuleSet
 from .runner import collect_cycle, digest_cycle
 from .services import ScriptedProbe, tier1_cycle
 from .state import State
+from .worker import RunResult, execute, next_queued
 
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 _ACCOUNT = "0" * 32
@@ -75,19 +81,13 @@ def _access_fetch(spec: list[dict]):
     return lambda since: fetch_access_events(_ACCOUNT, "fixture-token", since, client)
 
 
-def replay(fixture_dir: Path, rules_path: Path, investigator: InvestigatorConfig | None = None) -> list[str]:
-    """Run the fixture. Returns a list of mismatches; empty means it behaved as expected.
+class _Rig:
+    """One fixture's sources, temporary state and report directories, probe, and steps."""
 
-    investigator: an investigator block for the config (absent by default). With it absent or disabled,
-    Phase 1 must replay exactly as before.
-    """
-    spec = json.loads((Path(fixture_dir) / "fixture.json").read_text())
-    expected = spec.get("expected", {})
-    step_s = int(spec.get("advance_s", 120))
-
-    with tempfile.TemporaryDirectory(prefix="logwatch-replay-") as tmp:
-        root = Path(tmp)
-        paths: dict[str, Path] = {}
+    def __init__(self, spec: dict, rules_path: Path, root: Path, investigator: InvestigatorConfig | None):
+        self.spec = spec
+        self.step_s = int(spec.get("advance_s", 120))
+        self.paths: dict[str, Path] = {}
         sources = []
         for s in spec["sources"]:
             logs = []
@@ -95,10 +95,10 @@ def replay(fixture_dir: Path, rules_path: Path, investigator: InvestigatorConfig
                 p = root / "logs" / s["name"] / lf["file"]
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("")
-                paths.setdefault(lf["file"], p)
+                self.paths.setdefault(lf["file"], p)
                 logs.append(LogFile(str(p), lf.get("format", "plain")))
             sources.append(Source(s["name"], s.get("service"), s.get("docker"), tuple(logs), s.get("quiet_minutes")))
-        config = Config(
+        self.config = Config(
             sources=tuple(sources),
             state_dir=str(root / "state"),
             report_dir=str(root / "reports"),
@@ -107,27 +107,49 @@ def replay(fixture_dir: Path, rules_path: Path, investigator: InvestigatorConfig
             notify=NotifyConfig("http://fixture.invalid", "UNUSED", "fixture"),
             investigator=investigator,
         )
-        state = State(root / "state" / "replay.db")
-        rules = RuleSet.load(Path(rules_path))
-        steps = spec.get("steps", [])
-        probe = ScriptedProbe([s.get("probe", {}) for s in steps])
+        self.state = State(root / "state" / "replay.db")
+        self.rules = RuleSet.load(Path(rules_path))
+        self.steps = spec.get("steps", [])
+        self.probe = ScriptedProbe([s.get("probe", {}) for s in self.steps])
+        self.now = T0
+        self.llm = ScriptedLLM(spec["llm"]) if spec.get("llm") is not None else None
 
-        now = T0
-        collect_cycle(config, state, rules, now)  # first sight of every file
-        for step in steps:
-            now += timedelta(seconds=step_s)
-            _write(paths, step.get("append"))
-            for name in step.get("rotate", []):
-                os.rename(paths[name], str(paths[name]) + ".1")
-                paths[name].write_text("")
-            _write(paths, step.get("append_after"))
-            tier1_cycle(config, state, probe, now)
-            collect_cycle(config, state, rules, now, cf_fetch=_access_fetch(step["access"]) if "access" in step else None)
-            probe.advance()
+    def start(self) -> None:
+        collect_cycle(self.config, self.state, self.rules, self.now)  # first sight of every file
 
-        now += timedelta(seconds=step_s)
-        client = ScriptedLLM(spec["llm"]) if spec.get("llm") is not None else None
-        digest = digest_cycle(config, state, client, now).read_text()
+    def run_step(self, step: dict) -> None:
+        self.now += timedelta(seconds=self.step_s)
+        _write(self.paths, step.get("append"))
+        for name in step.get("rotate", []):
+            os.rename(self.paths[name], str(self.paths[name]) + ".1")
+            self.paths[name].write_text("")
+        _write(self.paths, step.get("append_after"))
+        tier1_cycle(self.config, self.state, self.probe, self.now)
+        collect_cycle(self.config, self.state, self.rules, self.now,
+                      cf_fetch=_access_fetch(step["access"]) if "access" in step else None)
+
+    def digest(self) -> str:
+        self.now += timedelta(seconds=self.step_s)
+        return digest_cycle(self.config, self.state, self.llm, self.now).read_text()
+
+
+def replay(fixture_dir: Path, rules_path: Path, investigator: InvestigatorConfig | None = None) -> list[str]:
+    """Run the fixture. Returns a list of mismatches; empty means it behaved as expected.
+
+    investigator: an investigator block for the config (absent by default). With it absent or disabled,
+    Phase 1 must replay exactly as before.
+    """
+    spec = json.loads((Path(fixture_dir) / "fixture.json").read_text())
+    expected = spec.get("expected", {})
+
+    with tempfile.TemporaryDirectory(prefix="logwatch-replay-") as tmp:
+        rig = _Rig(spec, rules_path, Path(tmp), investigator)
+        state, config = rig.state, rig.config
+        rig.start()
+        for step in rig.steps:
+            rig.run_step(step)
+            rig.probe.advance()
+        digest = rig.digest()
         notifier = MemoryNotifier()
         flush(state, notifier)
 
@@ -153,3 +175,146 @@ def replay(fixture_dir: Path, rules_path: Path, investigator: InvestigatorConfig
                 problems.append(f"digest_severity: expected {expected['digest_severity']}, got {got}")
         state.close()
         return problems
+
+
+# -- investigator fixtures -----------------------------------------------------------------
+
+class ScriptedInvestigator:
+    """A scripted Messages API client: each create() returns the next scripted response and records the body."""
+
+    def __init__(self, script: list[dict]):
+        self._script = list(script)
+        self.bodies: list[dict] = []
+
+    def create(self, body: dict, timeout: float) -> dict:
+        self.bodies.append(body)
+        if self._script:
+            return self._script.pop(0)
+        return {"content": [{"type": "text", "text": "The script has no more responses."}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+@dataclass
+class InvestigationReplay:
+    problems: list[str] = field(default_factory=list)
+    results: list[RunResult] = field(default_factory=list)
+    digest: str = ""
+    prior_memory_text: str = ""  # the last prior_investigations result of the last run, as the model saw it
+
+
+def _drain(rig: _Rig, deps: InvestigatorDeps, results: list[RunResult], notices: list[list[str]]) -> None:
+    """Claim queued rows (owner "replay") and run each in process, one at a time."""
+    config, state = rig.config, rig.state
+    ic = config.investigator
+    assert ic is not None
+    while not state.running():
+        inv = next_queued(config, state, rig.now)
+        if inv is None:
+            return
+        token = f"replay-{inv.id:08d}-token"
+        if not state.claim(inv.id, token, "replay", rig.now + timedelta(hours=1), rig.now):
+            return
+        seen = {i for i, *_ in state.outbox_pending()}
+        results.append(execute(config, state, deps, inv.id, token, now=lambda: rig.now))
+        notices.append([f"{t}\n{m}" for i, t, m, _ in state.outbox_pending() if i not in seen and t.startswith("Investigation:")])
+
+
+def _problems(expect: dict, result: RunResult, notices: list[str], label: str) -> list[str]:
+    out: list[str] = []
+    v = result.verdict
+    if "status" in expect and result.status != expect["status"]:
+        out.append(f"{label}status: expected {expect['status']}, got {result.status}")
+    if "outcome" in expect and result.outcome != expect["outcome"]:
+        out.append(f"{label}outcome: expected {expect['outcome']}, got {result.outcome}")
+    if "cause_category" in expect:
+        got = v["cause_category"] if v else None
+        if got != expect["cause_category"]:
+            out.append(f"{label}cause_category: expected {expect['cause_category']}, got {got}")
+    if "confidence" in expect:
+        got = v["confidence"] if v else None
+        if got != expect["confidence"]:
+            out.append(f"{label}confidence: expected {expect['confidence']}, got {got}")
+    for want in expect.get("must_cite", []):
+        ok = any(e["source"] == want["source"] and e["file"] == want["file"] and want["contains"] in e["quote"]
+                 for e in (v or {}).get("evidence", []))
+        if not ok:
+            out.append(f"{label}must_cite: no validated evidence from {want['source']} {want['file']} containing {want['contains']!r}")
+    if "max_tool_calls" in expect and len(result.calls) > expect["max_tool_calls"]:
+        out.append(f"{label}tool_calls: {len(result.calls)} is over {expect['max_tool_calls']}")
+    if "suspicious" in expect:
+        got = bool(v and v["suspicious_content"])
+        if got != expect["suspicious"]:
+            out.append(f"{label}suspicious: expected {expect['suspicious']}, got {got}")
+    if "rejected_calls_min" in expect:
+        rejected = sum(1 for c in result.calls if c.result.is_error)
+        if rejected < expect["rejected_calls_min"]:
+            out.append(f"{label}rejected_calls: {rejected} is under {expect['rejected_calls_min']}")
+    for text in expect.get("notification_contains", []):
+        if not any(text in n for n in notices):
+            out.append(f"{label}notification_contains: {text!r} is missing from the notification")
+    return out
+
+
+def replay_investigation(fixture_dir: Path, rules_path: Path, client: ToolClient | None = None) -> InvestigationReplay:
+    """Replay the fixture's Phase 1 steps with the investigator enabled, running queued rows after each step.
+
+    investigator.json (next to fixture.json):
+      enqueue       {kind: "manual", source} or a list of them; each is requested after the steps, as the CLI
+                    would, and run before the next. Omitted when the fixture's own alerts trigger the run.
+      append_logs   [{file, repeat, line}] written before the first step (the Phase 1 fixture.json stays as is)
+      script        scripted Messages API responses, in order across all runs; ignored when `client` is given
+      expect        one dict, or a list with one dict per run in order: status, outcome, cause_category,
+                    confidence, must_cite [{source, file, contains}], max_tool_calls, suspicious, rejected_calls_min,
+                    notification_contains, memory_absent (checked against the last run's prior_investigations
+                    result and the investigation_memory table)
+    """
+    fixture_dir = Path(fixture_dir)
+    spec = json.loads((fixture_dir / "fixture.json").read_text())
+    inv_spec = json.loads((fixture_dir / "investigator.json").read_text())
+    scripted = client if client is not None else ScriptedInvestigator(inv_spec.get("script", []))
+    enqueue = inv_spec.get("enqueue") or []
+    enqueue = [enqueue] if isinstance(enqueue, dict) else enqueue
+    expects = inv_spec.get("expect", {})
+    expects = [expects] if isinstance(expects, dict) else expects
+    block = InvestigatorConfig(enabled=True, base_url="http://fixture.invalid", api_key_env="UNUSED")
+    out = InvestigationReplay()
+
+    with tempfile.TemporaryDirectory(prefix="logwatch-replay-") as tmp:
+        rig = _Rig(spec, rules_path, Path(tmp), block)
+        state, config = rig.state, rig.config
+        deps = InvestigatorDeps(client=scripted, probe=rig.probe, rules=rig.rules, clock=lambda: 0.0)
+        notices: list[list[str]] = []
+        rig.start()
+        _write(rig.paths, inv_spec.get("append_logs"))
+        for step in rig.steps:
+            rig.run_step(step)
+            _drain(rig, deps, out.results, notices)
+            rig.probe.advance()
+        out.digest = rig.digest()
+        _drain(rig, deps, out.results, notices)
+        for req in enqueue:
+            sig, source, title, payload, suspicious = manual_request(config, state, rig.now, source=req["source"])
+            t = manual_trigger(sig, source, title, payload)
+            trigger(config, state, replace(t, suspicious=suspicious), rig.now)
+            _drain(rig, deps, out.results, notices)
+
+        if len(out.results) != len(expects):
+            out.problems.append(f"runs: expected {len(expects)}, got {len(out.results)}")
+        for i, (result, expect, note) in enumerate(zip(out.results, expects, notices)):
+            label = f"run {i + 1}: " if len(expects) > 1 else ""
+            out.problems += _problems(expect, result, note, label)
+
+        if out.results:
+            for c in reversed(out.results[-1].calls):
+                if c.name == "prior_investigations" and not c.result.is_error:
+                    out.prior_memory_text = c.result.text
+                    break
+        table = json.dumps([state.memory_for(src.name, "0000-00-00") for src in config.sources])
+        for expect in expects:
+            for text in expect.get("memory_absent", []):
+                if text in out.prior_memory_text:
+                    out.problems.append(f"memory_absent: {text!r} appears in the prior_investigations result")
+                if text in table:
+                    out.problems.append(f"memory_absent: {text!r} appears in the investigation_memory table")
+        state.close()
+    return out
