@@ -22,7 +22,6 @@ Prompt-injection stance:
 from __future__ import annotations
 
 import json
-import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -36,7 +35,7 @@ from .llm import LoopLimits, ToolClient, run_tool_loop
 from .notify import MAX_MESSAGE_CHARS, enqueue
 from .report import NOTE_WARNING, SUSPICIOUS_RULE, _code, _plain
 from .rules import RuleSet
-from .verdict import LABEL, LINK_REMOVED, _LINK, _no_links  # noqa: F401 - shared with the verdict module
+from .verdict import LABEL, LINK_REMOVED, _no_links  # noqa: F401 - shared with the verdict module
 from .state import Investigation, State
 from .readlog import Window, windows as readlog_windows
 from .tools import CLUSTER_ID, REGISTRY, Outbound, ToolContext, ToolResult, open_alert_keys

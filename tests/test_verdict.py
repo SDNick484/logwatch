@@ -79,7 +79,7 @@ def test_evidence_whitespace_normalised():
 
 
 def test_evidence_wrong_file_dropped():
-    v = validate_verdict(raw(evidence=[ev(file="other.log"), ev(file="app.log", line=3)]), CALLS, False)
+    v = validate_verdict(raw(evidence=[ev(file="other.log"), ev(file="app.log", line=3, quote="old rotated")]), CALLS, False)
     assert v["evidence"] == [] and v["confidence"] == "low"
     v = validate_verdict(raw(evidence=[ev(file="app.log.1", line=3, quote="old rotated")]), CALLS, False)
     assert len(v["evidence"]) == 1
@@ -188,3 +188,29 @@ def test_memory_row_rejects_unknown_rule_or_source():
     assert memory_row(inv(payload={"alert_kind": "bogus"}), None, "fallback", set(), {"app"}, "d") is None
     assert memory_row(inv("cluster", {}), None, "fallback", set(), {"app"}, "d")[3] == "cluster"
     assert memory_row(inv("manual", {}), None, "fallback", set(), {"app"}, "d")[3] == "manual"
+
+
+def test_partial_report_ranges_are_per_file():
+    out = render_report(inv(), None, "fallback", CALLS, (0, 0), 0.0)
+    assert "app.log.1 lines 3-3" in out and "app.log lines 10-12" in out and "lines 3-12" not in out
+
+
+def test_partial_report_never_shows_grep_or_links():
+    calls = [CallRecord(1, "read_log", {"source": "app", "file": "app.log", "grep": "https://example.com/x"}, result(READ))]
+    out = render_report(inv(), None, "fallback", calls, (0, 0), 0.0)
+    assert "example.com" not in out and "grep=<21 chars>" in out
+    calls = [CallRecord(1, "service_status", {"source": "see http://example.com/y"}, result({}))]
+    assert "example.com" not in render_report(inv(), None, "fallback", calls, (0, 0), 0.0)
+
+
+def test_memory_row_excludes_flagged_partial():
+    assert memory_row(inv(), None, "fallback", set(), {"app"}, "d", flagged=True) is None
+    assert memory_row(inv(), None, "fallback", set(), {"app"}, "d") is not None
+
+
+def test_quote_json_escapes_decoded():
+    data = {"source": "app", "file": "app.log", "lines": [{"line": 1, "text": 'say "hi" <b> now'}]}
+    calls = [CallRecord(1, "read_log", {}, result(data))]
+    for q in ('say \\"hi\\" \\u003cb\\u003e now', 'say "hi" <b> now'):
+        v = validate_verdict(raw(evidence=[ev(line=1, quote=q)]), calls, False)
+        assert len(v["evidence"]) == 1, q

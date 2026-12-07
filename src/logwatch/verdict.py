@@ -129,8 +129,22 @@ def _log_rows(rec: CallRecord) -> list[tuple[str | None, str | None, int, str]]:
     return out
 
 
-def _quote_in(quote: str, haystack: str) -> bool:
-    decoded = _norm(quote.replace("\\u003c", "<").replace("\\u003e", ">"))
+_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
+
+
+def _unescape(m: "re.Match[str]") -> str:
+    e = m.group(1)
+    if e[0] == "u":
+        return chr(int(e[1:], 16))
+    return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(e, e)
+
+
+def _decode(quote: str) -> str:
+    """The quote with JSON escapes (as in the wrapped text the model saw) decoded, whitespace normalised."""
+    return _norm(_ESCAPE.sub(_unescape, quote))
+
+
+def _quote_in(decoded: str, haystack: str) -> bool:
     return len(decoded) >= 3 and decoded in _norm(haystack)
 
 
@@ -138,7 +152,7 @@ def _check_evidence(item: dict, by_call: dict[int, CallRecord]) -> dict | None:
     rec = by_call.get(item["call"])
     if rec is None:
         return None
-    quote = item["quote"][:MAX_QUOTE]
+    quote = _decode(item["quote"])[:MAX_QUOTE]
     source, file, line = item.get("source"), item.get("file"), item.get("line")
     if rec.name in LOG_TOOLS:
         if not (isinstance(source, str) and isinstance(file, str) and _is_int(line)):
@@ -150,8 +164,7 @@ def _check_evidence(item: dict, by_call: dict[int, CallRecord]) -> dict | None:
             return None
         if not _quote_in(quote, rec.result.plain):
             return None
-    decoded = _norm(quote.replace("\\u003c", "<").replace("\\u003e", ">"))
-    return {"call": item["call"], "source": source, "file": file, "line": line, "quote": _no_links(decoded)[:MAX_QUOTE]}
+    return {"call": item["call"], "source": source, "file": file, "line": line, "quote": _no_links(quote)[:MAX_QUOTE]}
 
 
 def validate_verdict(raw: Any, calls: list[CallRecord], flagged: bool) -> dict | None:
@@ -182,14 +195,24 @@ def validate_verdict(raw: Any, calls: list[CallRecord], flagged: bool) -> dict |
 
 # -- report ---------------------------------------------------------------------------
 
+def _arg_text(key: Any, value: Any) -> str:
+    if key == "grep" and isinstance(value, str):
+        return f"grep=<{len(value)} chars>"
+    return f"{_plain(key, 20)}={_plain(_no_links(str(value)), 40)}"
+
+
 def _call_line(c: CallRecord) -> str:
     args = c.args
-    shown = ", ".join(f"{_plain(k, 20)}={_plain(v, 40)}" for k, v in args.items()) if isinstance(args, dict) else ""
+    shown = ", ".join(_arg_text(k, v) for k, v in args.items()) if isinstance(args, dict) else ""
     line = f"call {c.call}, {_plain(c.name, 40)}({shown})"
     if c.name == "read_log" and not c.result.is_error and isinstance(c.result.data, dict):
-        nums = [r["line"] for r in c.result.data.get("lines") or [] if isinstance(r, dict) and _is_int(r.get("line"))]
-        if nums:
-            line += f": file lines {min(nums)}-{max(nums)}"
+        data = c.result.data
+        ranges: dict[str, list[int]] = {}
+        for r in data.get("lines") or []:
+            if isinstance(r, dict) and _is_int(r.get("line")):
+                ranges.setdefault(str(r.get("file", data.get("file"))), []).append(r["line"])
+        if ranges:
+            line += ": " + ", ".join(f"{_plain(f, 80)} lines {min(n)}-{max(n)}" for f, n in ranges.items())
     return line
 
 
@@ -233,8 +256,11 @@ def render_notification(inv: "Investigation", verdict: dict | None, outcome: str
     tail = f"Report: {_plain(report_path, 400)}"
     cause = f"Cause: {_plain(verdict['cause'], MAX_CAUSE)}" if verdict else "No verdict was produced."
     room = MAX_MESSAGE_CHARS - len("\n".join(head + ["", tail])) - 1
-    return title, "\n".join(head + [cause[:max(room, 0)], tail])[:MAX_MESSAGE_CHARS] if room > 0 else \
-        "\n".join(head + [tail])[:MAX_MESSAGE_CHARS]
+    if room > 0:
+        body = "\n".join(head + [cause[:room], tail])
+    else:
+        body = "\n".join(head + [tail])
+    return title, body[:MAX_MESSAGE_CHARS]
 
 
 # -- memory ---------------------------------------------------------------------------
@@ -252,9 +278,9 @@ def _alert_kind(inv: "Investigation") -> str | None:
 
 
 def memory_row(inv: "Investigation", verdict: dict | None, outcome: str, rule_names: set[str],
-               source_names: set[str], day: str) -> tuple | None:
+               source_names: set[str], day: str, *, flagged: bool = False) -> tuple | None:
     """(inv_id, day, source, alert_kind, cause_category, confidence, outcome), enum values and config names only."""
-    if verdict is not None and verdict["suspicious_content"]:
+    if flagged or (verdict is not None and verdict["suspicious_content"]):
         return None
     if outcome not in OUTCOMES or inv.source not in source_names:
         return None
