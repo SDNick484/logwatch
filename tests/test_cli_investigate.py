@@ -111,7 +111,7 @@ def run(monkeypatch, capsys):
 
 
 def call_log(n=5):
-    return use("t1", "log_tail", {"source": "app", "log": 0, "lines": n})
+    return use("t1", "read_log", {"source": "app", "file": "app.log", "since": None, "until": None, "grep": None, "regex": None})
 
 
 def good(client_evidence=True):
@@ -192,7 +192,7 @@ def test_the_note_is_printed_recorded_and_queued_nowhere(env, run):
     assert "Investigation of source app (requested by hand)" in out
     assert "Written by a model from redacted log excerpts; check before acting." in out
     assert "Cause (medium confidence): The worker cannot reach its database." in out
-    assert 'call 1, log_tail(source=app, log=0, lines=5): "refused the connection"' in out
+    assert 'call 1, read_log(source=app, file=app.log, since=None, until=None, grep=None, regex=None): "refused the connection"' in out
     assert "Next step: Check the database." in out and "Warning" not in out
     assert "Tokens: 2000 in, 200 out" in out
     (inv,) = env.manual()

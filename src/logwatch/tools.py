@@ -23,7 +23,8 @@ from .cluster import _template as event_template
 from .config import Config, Source
 from .enums import MEMORY_KINDS  # noqa: F401 - re-exported
 from .parse import parse_line
-from .readlog import ToolError, file_names, parse_range
+from . import readlog
+from .readlog import ToolError, compile_grep, file_names, parse_range, read_numbered_tail, regex_deadline, select_lines
 from .redact import AddressStandIns, redact, residual_secret_scan
 from .state import State
 
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
     from .services import ServiceProbe
 
 CLUSTER_ID = re.compile(r"^c[0-9a-f]{8}$")
-MAX_TAIL_LINES = 200
 CONTEXT_MATCHES = 5
 CONTEXT_LINES = 5
 MAX_LINE_CHARS = 500  # per line in a tool result; the whole result is capped separately
@@ -265,10 +265,11 @@ def cluster_context(ctx: ToolContext, args: dict) -> Any:
     out = []
     for i, lf in enumerate(src.logs):
         try:
-            lines = ctx.read(lf.path, ctx.context_bytes)
+            numbered = read_numbered_tail(lf.path, ctx.context_bytes)
         except OSError as e:
             out.append({"log": i, "file": os.path.basename(lf.path), "error": e.strerror or type(e).__name__})
             continue
+        lines = [t for _, t in numbered]
         hits = [n for n, line in enumerate(lines)
                 if line.strip() and event_template(parse_line(src.name, lf.path, lf.format, line)) == template]
         for n in hits[-CONTEXT_MATCHES:]:
@@ -276,34 +277,48 @@ def cluster_context(ctx: ToolContext, args: dict) -> Any:
                 "log": i,
                 "file": os.path.basename(lf.path),
                 "before": [_cut(x) for x in lines[max(0, n - CONTEXT_LINES):n]],
-                "line": _cut(lines[n]),
+                "line": numbered[n][0],
+                "text": _cut(lines[n]),
                 "after": [_cut(x) for x in lines[n + 1:n + 1 + CONTEXT_LINES]],
             })
     return {"cluster_id": cid, "source": source, "template": template, "matches": out[-CONTEXT_MATCHES:]}
 
 
 @REGISTRY.register(
-    "log_tail",
-    "The last lines (1 to 200) of one declared log file of a source. log is the file's index "
-    "in that source's logs list, as shown in the first message.",
+    "read_log",
+    "Lines of one declared log file of a source, with absolute line numbers: the file and its .1 rotation, "
+    "the last 200 matches. file is a name from list_sources. since and until (ISO-8601 UTC, or null) select a "
+    "time range of at most 24 hours within the last 7 days. grep is a literal substring (or null); with "
+    "regex true it is a pattern of at most 64 characters with no backreferences, lookarounds, or nested repeats.",
     {
-        "source": {"type": "string", "description": "A source name from the first message"},
-        "log": {"type": "integer", "description": "Index of the log in the source's list, from 0"},
-        "lines": {"type": "integer", "description": "How many lines, 1 to 200"},
+        "source": {"type": "string", "description": "A source name from list_sources"},
+        "file": {"type": "string", "description": "A file name from list_sources for that source"},
+        "since": {"type": ["string", "null"], "description": "ISO-8601 start time, UTC, or null"},
+        "until": {"type": ["string", "null"], "description": "ISO-8601 end time, UTC, or null"},
+        "grep": {"type": ["string", "null"], "description": "Substring to match, or null"},
+        "regex": {"type": ["boolean", "null"], "description": "true to treat grep as a regular expression"},
     },
 )
-def log_tail(ctx: ToolContext, args: dict) -> Any:
+def read_log(ctx: ToolContext, args: dict) -> Any:
     src = _source(ctx, args)
-    index = args["log"]
-    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(src.logs):
-        raise ToolError(f"log must be an index from 0 to {len(src.logs) - 1}" if src.logs else "this source has no log files")
-    n = _int(args, "lines", 1, MAX_TAIL_LINES)
-    lf = src.logs[index]
+    name = args["file"]
+    lf = file_names(src).get(name) if isinstance(name, str) else None
+    if lf is None:
+        raise ToolError("unknown file; use a file name from list_sources")
+    lo, hi = parse_range(args["since"], args["until"], ctx.now)
+    grep = args["grep"]
+    match = None if grep is None else compile_grep(grep, args["regex"])
     try:
-        lines = ctx.read(lf.path, ctx.context_bytes)
+        if match is not None and args["regex"]:
+            with regex_deadline(readlog.REGEX_SECONDS):
+                rows = select_lines(src, lf, name, ctx.context_bytes, lo, hi, match)
+        else:
+            rows = select_lines(src, lf, name, ctx.context_bytes, lo, hi, match)
     except OSError as e:
         raise ToolError(f"cannot read the log: {e.strerror or type(e).__name__}") from None
-    return {"source": src.name, "log": index, "file": os.path.basename(lf.path), "lines": [_cut(x) for x in lines[-n:]]}
+    for r in rows:
+        r["text"] = _cut(r["text"])
+    return {"source": src.name, "file": name, "lines": rows}
 
 
 @REGISTRY.register(

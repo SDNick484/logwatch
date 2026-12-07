@@ -1,15 +1,29 @@
 """Log-reading helpers for the investigator's tools: file names and time ranges."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from typing import Any
-
 import os
+import re
+import signal
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterator
+
+try:  # Python 3.11+ keeps the parser private; older versions expose sre_parse
+    from re import _parser as sre_parse
+except ImportError:  # pragma: no cover
+    import sre_parse  # type: ignore[no-redef]
 
 from .config import LogFile, Source
+from .parse import parse_line
 
+MAX_REGEX = 64
+REGEX_SECONDS = 1.0
 MAX_RANGE = timedelta(hours=24)
 MAX_AGE = timedelta(days=7)
+MAX_LINES = 200
+_CHUNK = 1 << 20
 
 
 class ToolError(Exception):
@@ -68,3 +82,193 @@ def parse_range(since: Any, until: Any, now: datetime) -> tuple[datetime | None,
     if hi < lo:
         raise ToolError("since is in the future")
     return lo, hi
+
+
+# -- reading a window of a file, with absolute line numbers ----------------------------
+
+def _count_newlines(f, end: int) -> int:
+    """Newlines in the first `end` bytes of an open file, in chunks so memory stays bounded."""
+    f.seek(0)
+    n, left = 0, end
+    while left > 0:
+        chunk = f.read(min(_CHUNK, left))
+        if not chunk:
+            break
+        n += chunk.count(b"\n")
+        left -= len(chunk)
+    return n
+
+
+def _read_numbered(path: str, max_bytes: int) -> list[tuple[int, str]]:
+    """The complete lines in the last max_bytes of a file, each with its absolute 1-based line number."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        start = max(0, size - max_bytes)
+        before = 0
+        cut = False
+        if start > 0:
+            f.seek(start - 1)
+            cut = f.read(1) != b"\n"  # the window begins inside a line
+            before = _count_newlines(f, start)
+        f.seek(start)
+        data = f.read(size - start)
+    lines = data.split(b"\n")
+    first = before + 1
+    if cut:
+        lines, first = lines[1:], first + 1
+    if lines and lines[-1] == b"":
+        lines = lines[:-1]
+    return [(first + i, ln.decode("utf-8", errors="replace").rstrip("\r")) for i, ln in enumerate(lines)]
+
+
+def read_numbered_tail(path: str, max_bytes: int) -> list[tuple[int, str]]:
+    return _read_numbered(path, max_bytes)
+
+
+def _windows(path: str, max_bytes: int) -> list[tuple[bool, list[tuple[int, str]]]]:
+    """[(is_rotated, lines)], the `.1` rotation first when it exists; max_bytes covers both, from the end."""
+    main = _read_numbered(path, max_bytes)  # an unreadable main file raises OSError
+    out: list[tuple[bool, list[tuple[int, str]]]] = [(False, main)]
+    try:
+        used = os.stat(path).st_size
+        room = max_bytes - used
+        if room > 0:
+            out.insert(0, (True, _read_numbered(path + ".1", room)))
+    except OSError:
+        pass
+    return out
+
+
+def read_window(path: str, max_bytes: int) -> list[tuple[int, str]]:
+    """(absolute line number, text) for the `.1` rotation (when present) and then the file."""
+    return [row for _, lines in _windows(path, max_bytes) for row in lines]
+
+
+# -- grep ------------------------------------------------------------------------------
+
+_REPEATS = tuple(getattr(sre_parse, n) for n in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") if hasattr(sre_parse, n))
+_BANNED = tuple(getattr(sre_parse, n) for n in ("GROUPREF", "GROUPREF_EXISTS", "ASSERT", "ASSERT_NOT") if hasattr(sre_parse, n))
+
+
+def _subpatterns(av: Any) -> Iterator[Any]:
+    if isinstance(av, sre_parse.SubPattern):
+        yield av
+    elif isinstance(av, (tuple, list)):
+        for x in av:
+            yield from _subpatterns(x)
+
+
+def _check(tree: Any, in_repeat: bool) -> None:
+    for op, av in tree:
+        if op in _BANNED:
+            raise ToolError("grep patterns may not use backreferences or lookarounds")
+        is_repeat = op in _REPEATS
+        if is_repeat and in_repeat:
+            raise ToolError("grep patterns may not nest one repeat inside another")
+        for sub in _subpatterns(av):
+            _check(sub, in_repeat or is_repeat)
+
+
+def compile_grep(grep: Any, regex: Any) -> Callable[[str], bool]:
+    """A line predicate. grep is a literal substring unless regex is true."""
+    if not isinstance(grep, str):
+        raise ToolError("grep must be a string")
+    if regex is not None and not isinstance(regex, bool):
+        raise ToolError("regex must be true or false")
+    if not regex:
+        return lambda line: grep in line
+    if len(grep) > MAX_REGEX:
+        raise ToolError(f"a grep pattern is at most {MAX_REGEX} characters")
+    try:
+        _check(sre_parse.parse(grep), False)
+        pat = re.compile(grep)
+    except ToolError:
+        raise
+    except (re.error, RecursionError, OverflowError, ValueError):
+        raise ToolError("grep is not a valid pattern") from None
+    return lambda line: pat.search(line) is not None
+
+
+@contextmanager
+def regex_deadline(seconds: float) -> Iterator[None]:
+    """Raise ToolError("grep timed out") if the body runs longer than `seconds`. A no-op off the main thread."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def fire(signum, frame):  # noqa: ARG001
+        raise ToolError("grep timed out")
+
+    prev_handler = signal.signal(signal.SIGALRM, fire)
+    prev_delay, prev_interval = signal.setitimer(signal.ITIMER_REAL, seconds)
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        except ToolError:  # the alarm fired in the instant between the body and here
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_delay > 0:
+            signal.setitimer(signal.ITIMER_REAL, max(prev_delay - (time.monotonic() - t0), 0.001), prev_interval)
+
+
+# -- timestamps and the read_log core ---------------------------------------------------
+
+_LEADING_TS = re.compile(r"^\W{0,2}(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(\.\d+)?\s?(Z|[+-]\d\d:?\d\d)?")
+_JSON_TS = ("time", "timestamp", "ts", "@timestamp")
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def line_time(source: str, lf: LogFile, line: str) -> datetime | None:
+    """The line's own timestamp (naive means UTC), or None."""
+    ev = parse_line(source, lf.path, lf.format, line)
+    if ev.ts is not None:
+        return _as_utc(ev.ts)
+    for key in _JSON_TS:
+        v = ev.fields.get(key)
+        if v:
+            try:
+                return _as_utc(datetime.fromisoformat(v.replace("Z", "+00:00")))
+            except ValueError:
+                pass
+    m = _LEADING_TS.match(line)
+    if m:
+        tz = m[4]
+        if tz and tz != "Z" and ":" not in tz:
+            tz = tz[:3] + ":" + tz[3:]
+        try:
+            return _as_utc(datetime.fromisoformat(f"{m[1]}T{m[2]}{m[3] or ''}{'+00:00' if tz == 'Z' else tz or ''}"))
+        except ValueError:
+            return None
+    return None
+
+
+def select_lines(
+    src: Source, lf: LogFile, name: str, max_bytes: int,
+    lo: datetime | None, hi: datetime | None, match: Callable[[str], bool] | None,
+) -> list[dict]:
+    """The last MAX_LINES lines of the window that fall in the range and match, as {line, text[, file]}."""
+    out: list[dict] = []
+    last: datetime | None = None
+    for rotated, lines in _windows(lf.path, max_bytes):
+        for n, text in lines:
+            if lo is not None or hi is not None:
+                ts = line_time(src.name, lf, text)
+                if ts is not None:
+                    last = ts
+                if last is None or (lo is not None and last < lo) or (hi is not None and last > hi):
+                    continue
+            if match is not None and not match(text):
+                continue
+            row: dict = {"line": n, "text": text}
+            if rotated:
+                row["file"] = name + ".1"
+            out.append(row)
+            if len(out) > MAX_LINES * 2:
+                del out[:MAX_LINES]
+    return out[-MAX_LINES:]

@@ -50,7 +50,7 @@ llm:
 #     findings_min_severity: high   # low | medium | high
 #     clusters_min_severity: high   # low | medium | high
 #   max_tool_result_chars: 6000     # per tool result, after redaction
-#   context_bytes: 1048576          # how far back cluster_context and log_tail read
+#   context_bytes: 1048576          # how far back cluster_context and read_log read
 
 notify:
   base_url: http://homeassistant.example:8123

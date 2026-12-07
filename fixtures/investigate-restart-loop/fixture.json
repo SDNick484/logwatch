@@ -42,11 +42,14 @@
     {
      "type": "tool_use",
      "id": "toolu_01",
-     "name": "log_tail",
+     "name": "read_log",
      "input": {
       "source": "app",
-      "log": 0,
-      "lines": 20
+      "file": "app.log",
+      "since": null,
+      "until": null,
+      "grep": null,
+      "regex": null
      }
     },
     {
