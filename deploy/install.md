@@ -428,12 +428,13 @@ adjust paths if your `state_dir` and `report_dir` differ. These steps cost a few
 
 2. **logwatch (through the helper).** Replay two fixtures from the checkout. They run against a scripted
    model, so they cost nothing and do not need the key. The fixtures ship in the repository's `fixtures/`
-   directory (the cloned `/opt/logwatch/src/fixtures`), not in the venv:
+   directory (the cloned `/opt/logwatch/src/fixtures`), not in the venv. Give absolute paths: `su` keeps
+   the current directory, and from root's home (`/root`, mode 0700) a relative path fails with
+   "Permission denied":
 
    ```sh
-   cd /opt/logwatch/src
-   run_as_logwatch replay-investigation fixtures/investigate-restart-loop    # expect: ok
-   run_as_logwatch replay-investigation fixtures/investigate-injection       # expect: ok
+   run_as_logwatch replay-investigation /opt/logwatch/src/fixtures/investigate-restart-loop    # expect: ok
+   run_as_logwatch replay-investigation /opt/logwatch/src/fixtures/investigate-injection       # expect: ok
    ```
 
 3. **root.** Restart the service:
@@ -512,11 +513,18 @@ The audit and report directories are not pruned automatically.
 
 ## Upgrade
 
+Run it as one command, so a failed pull stops before `pip` reinstalls the old checkout and
+the restart brings the old code back up:
+
 ```sh
-git -C /opt/logwatch/src pull
-/opt/logwatch/venv/bin/pip install /opt/logwatch/src
-rc-service logwatch restart
+git -C /opt/logwatch/src pull --ff-only &&
+  /opt/logwatch/venv/bin/pip install /opt/logwatch/src &&
+  git -C /opt/logwatch/src log --oneline -1 &&
+  rc-service logwatch restart
 ```
+
+The commit it prints should match the newest commit on `main` on GitHub. If it does not, or
+the last line is not the restart, the upgrade did not happen.
 
 If `git pull` stops with "Your local changes to the following files would be overwritten"
 and lists files under `build/lib/`, run `git -C /opt/logwatch/src checkout -- build` and pull
