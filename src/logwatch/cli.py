@@ -122,6 +122,8 @@ def _check_config(path: str) -> int:
             elif not os.access(lf.path, os.R_OK):
                 print(f"warning: cannot read {lf.path} as this user (source {src.name})")
     wanted = [config.notify.token_env]
+    if config.notify.reports is not None:
+        wanted.append(config.notify.reports.webhook_env)
     if config.llm.enabled:
         wanted.append(config.llm.api_key_env)
     if config.cloudflare:

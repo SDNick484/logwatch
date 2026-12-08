@@ -384,3 +384,100 @@ def test_service_tick_keeps_the_cycle_order_and_runs_the_supervisor_last(tmp_pat
     assert order == ["tier1", "collect", "notify", "supervisor", "notify", "supervisor",
                      "tier1", "notify", "supervisor"]
     Service(config, "c.yaml", rt, state, None).tick(100.0)  # Phase 1: no supervisor, nothing else runs
+
+
+# -- reading the digest in Home Assistant -------------------------------------------------
+
+from logwatch.config import ReportsConfig  # noqa: E402
+
+
+def _with_reports(config):
+    return replace(config, notify=replace(config.notify, reports=ReportsConfig("/logwatch-reports", "HOOK", 14000)))
+
+
+def _digest_row(state):
+    [(id_, title, message, _)] = [r for r in state.outbox_pending() if r[1] == "Daily digest"]
+    return id_, message
+
+
+def test_digest_message_lists_findings_and_marks_the_report(tmp_path):
+    config, state = setup(tmp_path, "app")
+    write(tmp_path, "app", "/.env", 404, 300)
+    collect_cycle(config, state, RULES, NOW)
+    path = digest_cycle(config, state, None, NOW)
+    _, message = _digest_row(state)
+    lines = message.splitlines()
+    assert lines[0].startswith("0 high, 1 medium, 0 low findings.")
+    assert lines[1] == "medium  path-scanning · app: 300"
+    assert lines[-1] == f"Report: {path}" and "203.0.113.9" not in message
+    assert json.loads(state.get_kv("report:pending:digest")) == {
+        "path": str(path), "generated": NOW.isoformat(), "severity": "medium"}
+
+
+def test_digest_message_without_findings_is_unchanged(tmp_path):
+    config, state = setup(tmp_path, "app")
+    path = digest_cycle(config, state, None, NOW)
+    _, message = _digest_row(state)
+    assert message == f"0 high, 0 medium, 0 low findings. 0 clusters of other activity (0 lines). Report: {path}"
+
+
+def test_digest_notification_has_url_only_when_configured(tmp_path):
+    config, state = setup(tmp_path, "app")
+    digest_cycle(config, state, None, NOW)
+    assert state.outbox_url(_digest_row(state)[0]) is None
+    state.outbox_done(_digest_row(state)[0])
+    digest_cycle(_with_reports(config), state, None, NOW + timedelta(days=1))
+    assert state.outbox_url(_digest_row(state)[0]) == "/logwatch-reports"
+
+
+def test_digest_cycle_never_talks_to_home_assistant(tmp_path, monkeypatch):
+    # the cycle only records the report; the service publishes it, so a Home Assistant that is down costs nothing here
+    def no_network(*a, **k):
+        raise AssertionError("digest_cycle opened a connection")
+
+    monkeypatch.setattr(httpx.Client, "post", no_network)
+    config, state = setup(tmp_path, "app")
+    path = digest_cycle(_with_reports(config), state, None, NOW)
+    assert path.exists() and titles(state) == ["Daily digest"]
+
+
+def test_service_publishes_reports_before_it_flushes(tmp_path, monkeypatch):
+    import logwatch.runner as runner
+    from logwatch.notify import MemoryNotifier
+    from logwatch.runner import Runtime, Service
+    from logwatch.services import ScriptedProbe
+
+    config, state = setup(tmp_path, "app")
+    order = []
+    monkeypatch.setattr(runner, "tier1_cycle", lambda *a: None)
+    monkeypatch.setattr(runner, "collect_cycle", lambda *a: None)
+    monkeypatch.setattr(runner, "publish_pending", lambda c, s: order.append(("publish", c is config, s is state)))
+    monkeypatch.setattr(runner, "flush", lambda *a: order.append("notify"))
+    state.set_kv("digest:last", datetime.now().astimezone().isoformat())
+    rt = Runtime(probe=ScriptedProbe([{}]), notifier=MemoryNotifier(), client=None, rules=RULES, cf_fetch=None)
+    service = Service(config, "c.yaml", rt, state, None)
+    service.tick(100.0)
+    service.tick(101.0)
+    assert order == [("publish", True, True), "notify"] * 2
+
+
+def test_a_broken_publish_does_not_cost_the_flush(tmp_path, monkeypatch):
+    import logwatch.runner as runner
+    from logwatch.notify import MemoryNotifier, enqueue
+    from logwatch.runner import Runtime, Service
+    from logwatch.services import ScriptedProbe
+
+    config, state = setup(tmp_path, "app")
+
+    def boom(*a):
+        raise RuntimeError("publish broke")
+
+    monkeypatch.setattr(runner, "tier1_cycle", lambda *a: None)
+    monkeypatch.setattr(runner, "collect_cycle", lambda *a: None)
+    monkeypatch.setattr(runner, "publish_pending", boom)
+    state.set_kv("digest:last", datetime.now().astimezone().isoformat())
+    notifier = MemoryNotifier()
+    enqueue(state, "t", "m", "high")
+    rt = Runtime(probe=ScriptedProbe([{}]), notifier=notifier, client=None, rules=RULES, cf_fetch=None)
+    Service(config, "c.yaml", rt, state, None).tick(100.0)
+    assert [t for t, _, _ in notifier.sent] == ["t"]

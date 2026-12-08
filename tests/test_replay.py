@@ -131,3 +131,14 @@ def test_once_investigate_runs_the_pending_queue(tmp_path, capsys, monkeypatch):
     assert main(["once", "investigate", str(cfg)]) == 0
     out = capsys.readouterr().out
     assert "investigation: failed: error:no-key" in out and "1 queued investigations run" in out
+
+
+def test_check_config_warns_about_the_report_webhook(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("LOGWATCH_HA_REPORT_WEBHOOK", raising=False)
+    reports = {"url": "/logwatch-reports", "webhook_env": "LOGWATCH_HA_REPORT_WEBHOOK"}
+    assert main(["check-config", str(_config(tmp_path, lambda d: d["notify"].update(reports=reports)))]) == 0
+    assert "LOGWATCH_HA_REPORT_WEBHOOK is not set" in capsys.readouterr().out
+    monkeypatch.setenv("LOGWATCH_HA_REPORT_WEBHOOK", "SECRET")
+    assert main(["check-config", str(_config(tmp_path, lambda d: d["notify"].update(reports=reports)))]) == 0
+    out = capsys.readouterr().out
+    assert "LOGWATCH_HA_REPORT_WEBHOOK" not in out and "SECRET" not in out

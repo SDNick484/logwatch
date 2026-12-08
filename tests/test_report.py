@@ -156,3 +156,32 @@ def test_digest_renders_verdicts_and_legacy_notes(tmp_path):
     assert "`tier1:x` (X): done: stop:refusal" in section
     assert "no note" not in section
     assert "**Restart loop: app** (`tier1:app`), confidence medium" in section  # a legacy note renders as before
+
+
+# -- finding lines for the notification --------------------------------------------------
+
+def test_finding_lines_are_ordered_and_name_no_log_text():
+    from logwatch.report import finding_lines
+
+    low = Finding("slow-response", "low", "app", "SUBJ-1", 3, "s", ("SAMPLE one",))
+    oom = Finding("oom", "high", "dinner-app", "SUBJ-2", 2, "s", ("SAMPLE two",))
+    lines = finding_lines([low, SCAN, oom])
+    assert lines == ["high  oom · dinner-app: 2", "medium  path-scanning · app: 300", "low  slow-response · app: 3"]
+    assert not any("SUBJ" in line or "SAMPLE" in line or "203.0.113.9" in line for line in lines)
+
+
+def test_finding_lines_merge_windows_and_stop_at_the_limit():
+    from logwatch.report import finding_lines
+
+    assert finding_lines([]) == []
+    assert finding_lines([SCAN, SCAN]) == ["medium  path-scanning · app: 600"]
+    many = [Finding(f"rule-{i}", "low", "app", "s", 10 - i, "s", ()) for i in range(7)]
+    lines = finding_lines(many, limit=5)
+    assert lines[:5] == [f"low  rule-{i} · app: {10 - i}" for i in range(5)] and lines[5:] == ["+2 more"]
+
+
+def test_finding_lines_are_short_and_single_line():
+    from logwatch.report import finding_lines
+
+    [line] = finding_lines([Finding("r" * 300 + "\nx", "low", "a\nb", "s", 1, "s", ())])
+    assert len(line) <= 120 and "\n" not in line

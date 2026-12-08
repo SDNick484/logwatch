@@ -25,7 +25,8 @@ from .investigate import InvestigatorDeps, enabled as investigator_enabled
 from .llm import AnthropicClient, Classification, LLMClient, classify
 from .notify import HomeAssistantNotifier, Notifier, enqueue, flush
 from .parse import parse_line
-from .report import SUSPICIOUS_RULE, render_digest, summarize
+from .publish import mark_report, publish_pending, report_url
+from .report import SUSPICIOUS_RULE, finding_lines, render_digest, summarize
 from .rules import RuleSet
 from .services import OpenRCProbe, ServiceProbe, tier1_cycle
 from .state import State
@@ -185,7 +186,10 @@ def digest_cycle(
 
     severity, counts = summarize(findings, clusters, classifications)
     note = "" if classifications is not None else " Model classification was unavailable."
-    enqueue(state, "Daily digest", f"{counts}{note} Report: {path}", severity)
+    _guard("recording the report", lambda: mark_report(state, "digest", str(path), now, severity))
+    lines = finding_lines(findings)
+    message = "\n".join([f"{counts}{note}", *lines, f"Report: {path}"]) if lines else f"{counts}{note} Report: {path}"
+    enqueue(state, "Daily digest", message, severity, url=report_url(config))
     if unwatched is not None:
         _nudge_unwatched(state, unwatched)
     state.set_kv("digest:last", now.isoformat())
@@ -291,6 +295,8 @@ class Service:
         if due and mono - self._last_digest_try >= 600:  # a failing digest is retried every 10 minutes, not every loop
             self._last_digest_try = mono
             _safe("digest", lambda: digest_cycle(config, state, rt.client, local, rt.scan, rt.investigator))
+        # Before flush, so the report a notification links to is already in Home Assistant when it arrives.
+        _safe("publish", lambda: publish_pending(config, state))
         _safe("notify", lambda: flush(state, rt.notifier))
         # After flush, so the alert is delivered before the model is called. The supervisor never blocks: the
         # investigation runs in a child process it can always stop.
