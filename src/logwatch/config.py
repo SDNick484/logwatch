@@ -101,10 +101,19 @@ _INVESTIGATOR_FLOATS = (
 
 
 @dataclass(frozen=True)
+class ReportsConfig:
+    """Publishing the latest reports to Home Assistant, so a notification can open them."""
+    url: str                 # tap target: a path inside Home Assistant, never another site
+    webhook_env: str         # name of the env var holding the webhook id, never the id itself
+    max_bytes: int = 14000   # cap on the markdown sent per report
+
+
+@dataclass(frozen=True)
 class NotifyConfig:
     base_url: str
     token_env: str
     service: str
+    reports: ReportsConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +267,25 @@ def _investigator(raw: Any) -> InvestigatorConfig:
     return InvestigatorConfig(**opts)
 
 
+def _reports(raw: Any) -> ReportsConfig:
+    where = "notify.reports"
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be a mapping")
+    unknown = sorted(set(raw) - {"url", "webhook_env", "max_bytes"})
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(unknown)}")
+    url = _need(raw, "url", where)
+    if not isinstance(url, str) or not url.startswith("/") or url.startswith("//"):
+        raise ConfigError(f"{where}.url {url!r} must be a path inside Home Assistant, starting with one '/'")
+    env = _need(raw, "webhook_env", where)
+    if not isinstance(env, str) or not env:
+        raise ConfigError(f"{where}.webhook_env must be the name of an environment variable")
+    max_bytes = raw.get("max_bytes", 14000)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1000 <= max_bytes <= 60000:
+        raise ConfigError(f"{where}.max_bytes must be an integer from 1000 to 60000, got {max_bytes!r}")
+    return ReportsConfig(url=url, webhook_env=env, max_bytes=max_bytes)
+
+
 def load_config(path: Path) -> Config:
     try:
         data = yaml.safe_load(Path(path).read_text())
@@ -286,6 +314,7 @@ def load_config(path: Path) -> Config:
         base_url=str(_need(n_raw, "base_url", "notify")).rstrip("/"),
         token_env=str(_need(n_raw, "token_env", "notify")),
         service=_name(_need(n_raw, "service", "notify"), "service", "notify"),
+        reports=_reports(n_raw["reports"]) if n_raw.get("reports") is not None else None,
     )
     cf = None
     if data.get("cloudflare"):

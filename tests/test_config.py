@@ -263,3 +263,50 @@ def test_non_finite_floats_rejected(tmp_path, key, bad):
 def test_max_parallel_rejects_bool_and_float(tmp_path, bad):
     with pytest.raises(ConfigError, match="max_parallel"):
         _inv(tmp_path, {"enabled": False, "max_parallel": bad})
+
+
+# -- notify.reports (optional) ----------------------------------------------------------
+
+_REPORTS = {"url": "/logwatch-reports", "webhook_env": "LOGWATCH_HA_REPORT_WEBHOOK"}
+
+
+def _with_reports(tmp_path, **over):
+    block = {k: v for k, v in {**_REPORTS, **over}.items() if v is not None}
+    return _write(tmp_path, lambda d: d["notify"].update(reports=block))
+
+
+def test_reports_absent_is_none():
+    assert load_config(EXAMPLE).notify.reports is None
+
+
+def test_reports_parsed(tmp_path):
+    from logwatch.config import ReportsConfig
+
+    cfg = load_config(_with_reports(tmp_path))
+    assert cfg.notify.reports == ReportsConfig("/logwatch-reports", "LOGWATCH_HA_REPORT_WEBHOOK", 14000)
+
+
+@pytest.mark.parametrize("url", ["https://evil.example/x", "//evil.example", "logwatch-reports", 7])
+def test_reports_url_must_be_a_path(tmp_path, url):
+    with pytest.raises(ConfigError, match=r"notify\.reports\.url"):
+        load_config(_with_reports(tmp_path, url=url))
+
+
+@pytest.mark.parametrize("value, ok", [(999, False), (60001, False), (True, False), ("5000", False), (1000, True), (60000, True)])
+def test_reports_max_bytes_bounds(tmp_path, value, ok):
+    path = _with_reports(tmp_path, max_bytes=value)
+    if ok:
+        assert load_config(path).notify.reports.max_bytes == value
+    else:
+        with pytest.raises(ConfigError, match=r"notify\.reports\.max_bytes"):
+            load_config(path)
+
+
+def test_reports_needs_webhook_env(tmp_path):
+    with pytest.raises(ConfigError, match="webhook_env"):
+        load_config(_with_reports(tmp_path, webhook_env=None))
+
+
+def test_reports_rejects_unknown_keys(tmp_path):
+    with pytest.raises(ConfigError, match="webhook_id"):
+        load_config(_with_reports(tmp_path, webhook_id="abc"))
