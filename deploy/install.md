@@ -177,7 +177,8 @@ entries to paste by hand.
 The digest notification ends with a file path on this host, which is no use on a phone. With this
 turned on, logwatch also sends the latest digest and the latest investigation report to Home
 Assistant, a dashboard shows them, and tapping the notification opens that dashboard in the Home
-Assistant app. The digest notification also lists its findings as `severity  rule · source: count`.
+Assistant app. With it on, the digest notification also lists its findings as
+`severity  rule · source: count`: names and counts only, never log text.
 
 What it does not do: there is no history (one digest, one investigation), and nothing in Home
 Assistant can act on logwatch. logwatch still opens no port.
@@ -286,9 +287,33 @@ rc-service logwatch restart
 
 `check-config` warns if the variable is not set. The next digest, or an investigation run by hand,
 is the first report to appear. A report longer than `max_bytes` is cut on a line boundary and ends
-with the path of the full file; findings come first, so it is the cluster table that is cut.
+with the path of the full file; findings come first, so it is the cluster table that is cut. Keep `max_bytes` near the default unless you have checked that Home
+Assistant's recorder accepts a larger attribute.
 
-### 5. Check that log text stays text
+### 5. Check that reports arrive
+
+Home Assistant answers a webhook post with success even when no sensor is listening for that id,
+so logwatch cannot tell a stored report from a dropped one. A mismatch between the two copies of
+the id, a missing `-digest` suffix, a template block that did not load, a `base_url` that reaches
+Home Assistant through a proxy or tunnel (refused by `local_only`), or a post that lands while
+Home Assistant is still starting all look like success to logwatch, and the card keeps its old
+report. So test the path once, from this host:
+
+```sh
+( set -a; . /etc/conf.d/logwatch; set +a
+  curl -sS -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' \
+    -d '{"kind":"digest","generated":"test","severity":"low","markdown":"# test\n\nIt works."}' \
+    "http://homeassistant.example:8123/api/webhook/${LOGWATCH_HA_REPORT_WEBHOOK}-digest" )
+```
+
+Use your own `notify.base_url`. The Daily digest card must now read "test" and "It works."; a
+`200` alone proves nothing. Repeat with `investigation` in both places. The next real report
+replaces the test. If a card ever shows an older time than its notification, repeat this check.
+
+`logwatch once digest` records its report but does not send it; the running service does, within
+a few seconds.
+
+### 6. Check that log text stays text
 
 Reports quote log lines, and log lines are written by strangers. logwatch escapes them, but the
 dashboard card is the last line of defence and its rules are Home Assistant's, so look once: open

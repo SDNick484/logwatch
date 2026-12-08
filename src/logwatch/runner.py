@@ -187,7 +187,8 @@ def digest_cycle(
     severity, counts = summarize(findings, clusters, classifications)
     note = "" if classifications is not None else " Model classification was unavailable."
     _guard("recording the report", lambda: mark_report(state, "digest", str(path), now, severity))
-    lines = finding_lines(findings)
+    # Only for an install that opted in to reading reports in Home Assistant: without the block, nothing changes.
+    lines = finding_lines(findings) if config.notify.reports is not None else []
     message = "\n".join([f"{counts}{note}", *lines, f"Report: {path}"]) if lines else f"{counts}{note} Report: {path}"
     enqueue(state, "Daily digest", message, severity, url=report_url(config))
     if unwatched is not None:

@@ -404,7 +404,7 @@ def test_digest_message_lists_findings_and_marks_the_report(tmp_path):
     config, state = setup(tmp_path, "app")
     write(tmp_path, "app", "/.env", 404, 300)
     collect_cycle(config, state, RULES, NOW)
-    path = digest_cycle(config, state, None, NOW)
+    path = digest_cycle(_with_reports(config), state, None, NOW)
     _, message = _digest_row(state)
     lines = message.splitlines()
     assert lines[0].startswith("0 high, 1 medium, 0 low findings.")
@@ -481,3 +481,13 @@ def test_a_broken_publish_does_not_cost_the_flush(tmp_path, monkeypatch):
     rt = Runtime(probe=ScriptedProbe([{}]), notifier=notifier, client=None, rules=RULES, cf_fetch=None)
     Service(config, "c.yaml", rt, state, None).tick(100.0)
     assert [t for t, _, _ in notifier.sent] == ["t"]
+
+
+def test_digest_message_with_findings_is_unchanged_when_not_opted_in(tmp_path):
+    # the spec: nothing changes for an install without notify.reports, and that includes the message text
+    config, state = setup(tmp_path, "app")
+    write(tmp_path, "app", "/.env", 404, 300)
+    collect_cycle(config, state, RULES, NOW)
+    path = digest_cycle(config, state, None, NOW)
+    _, message = _digest_row(state)
+    assert message == f"0 high, 1 medium, 0 low findings. 0 clusters of other activity (0 lines). Report: {path}"

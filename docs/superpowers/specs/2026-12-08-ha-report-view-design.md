@@ -11,7 +11,8 @@ notification should open the report itself, inside the Home Assistant app.
 ## Goals
 
 - Tapping a digest or investigation notification opens the matching report, rendered, in the HA app.
-- The digest notification names its findings (rule, source, count), so many days need no tap.
+- With the feature on, the digest notification names its findings (rule, source, count), so many
+  days need no tap.
 - Nothing changes for an install that does not opt in.
 
 ## Non-goals
@@ -79,7 +80,7 @@ Logwatch
   are recorded in the state database. The service, on its next tick and before it flushes
   notifications, sends `POST <base_url>/api/webhook/<id>-<kind>` with JSON
   `{kind: digest|investigation, generated: <ISO time>, severity, markdown}` and records the
-  success. A failure is retried on every tick until it succeeds, never raises into the cycle,
+  success. A failure is retried once a minute until it succeeds, never raises into the cycle,
   and is logged once per report in logwatch's own error log, which the next digest reports.
   No token is sent: the webhook id is the credential, and it lives in `/etc/conf.d/logwatch`
   next to the other secrets. The investigator's worker process never talks to HA: it keeps its
