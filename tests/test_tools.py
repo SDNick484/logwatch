@@ -421,7 +421,7 @@ def test_memory_migrates_existing_database(tmp_path):
     db.close()
     s = State(p)
     s.add_memory(1, "2026-01-01", "app", "manual", "unknown", "low", "fallback")
-    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 4
     State(p)  # second open is a no-op
 
 

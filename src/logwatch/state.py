@@ -50,7 +50,7 @@ def _in(values: tuple[str, ...]) -> str:
 
 
 # CHECK enums are frozen at table creation; changing an enum needs a table-rebuild migration.
-# schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
+# added in schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
 _V3_DDL = (
     "CREATE TABLE IF NOT EXISTS access_events (id INTEGER PRIMARY KEY, ts REAL NOT NULL, app TEXT NOT NULL, "
     "action TEXT NOT NULL, address TEXT NOT NULL, country TEXT NOT NULL)",
