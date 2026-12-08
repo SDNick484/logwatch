@@ -108,3 +108,47 @@ def test_ha_error_returns_false():
     n = HomeAssistantNotifier("http://ha.example:8123", "T", "svc",
                               http_client=httpx.Client(transport=httpx.MockTransport(boom)))
     assert n.send("t", "m", "low") is False
+
+
+# -- tap target -------------------------------------------------------------------------
+
+def _ha(seen):
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    return HomeAssistantNotifier("http://ha.example:8123", "TOKEN", "mobile_app_phone",
+                                 http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_ha_payload_has_tap_target():
+    seen = []
+    assert _ha(seen).send("t", "m", "low", url="/logwatch-reports") is True
+    assert seen == [{"title": "[low] t", "message": "m",
+                     "data": {"url": "/logwatch-reports", "clickAction": "/logwatch-reports"}}]
+
+
+def test_ha_payload_without_url_is_unchanged():
+    seen = []
+    assert _ha(seen).send("t", "m", "low") is True
+    assert seen == [{"title": "[low] t", "message": "m"}]
+
+
+def test_flush_passes_url_and_tolerates_three_arg_notifiers(tmp_path):
+    s, n = _state(tmp_path), MemoryNotifier()
+    enqueue(s, "t1", "m", "low", url="/v")
+    enqueue(s, "t2", "m", "low")
+    assert flush(s, n) == 2
+    assert n.sent == [("t1", "m", "low"), ("t2", "m", "low")] and n.urls == ["/v", None]
+
+    class ThreeArgs:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, title, message, severity):
+            self.sent.append(title)
+            return True
+
+    old = ThreeArgs()
+    enqueue(s, "t3", "m", "low")
+    assert flush(s, old) == 1 and old.sent == ["t3"]
