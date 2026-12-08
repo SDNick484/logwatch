@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Mapping
@@ -25,6 +26,7 @@ from .state import State
 
 KINDS = ("digest", "investigation")
 TIMEOUT_S = 5.0
+RETRY_S = 60.0  # the service calls publish_pending on every pass; a failed report waits this long
 _WEBHOOK_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -82,17 +84,24 @@ def _send(config: Config, kind: str, pending: str, webhook: str | None, http: ht
 
 
 def publish_pending(config: Config, state: State, env: Mapping[str, str] = os.environ,
-                    http_client: httpx.Client | None = None) -> int:
-    """Post every recorded report that Home Assistant does not have yet. Returns how many went. Never raises."""
+                    http_client: httpx.Client | None = None, now: float | None = None) -> int:
+    """Post every recorded report that Home Assistant does not have yet. Returns how many went. Never raises.
+
+    `now` is seconds on any clock (default time.time()); it only spaces out retries of a report that failed.
+    """
     reports = config.notify.reports
     if reports is None:
         return 0
     published = 0
+    now = time.time() if now is None else now
     http = http_client
     for kind in KINDS:
         try:
             pending = state.get_kv(f"report:pending:{kind}")
             if pending is None or pending == state.get_kv(f"report:published:{kind}"):
+                continue
+            failed_before = state.get_kv(f"report:failed:{kind}") == pending
+            if failed_before and 0 <= now - float(state.get_kv(f"report:failed_at:{kind}") or 0) < RETRY_S:
                 continue
             if http is None:
                 http = httpx.Client(timeout=TIMEOUT_S)
@@ -100,7 +109,9 @@ def publish_pending(config: Config, state: State, env: Mapping[str, str] = os.en
             if why is None:
                 state.set_kv(f"report:published:{kind}", pending)
                 published += 1
-            elif state.get_kv(f"report:failed:{kind}") != pending:  # one line per report, however many retries
+                continue
+            state.set_kv(f"report:failed_at:{kind}", repr(now))
+            if not failed_before:  # one line per report, however many retries
                 state.set_kv(f"report:failed:{kind}", pending)
                 print(f"logwatch: could not publish the {kind} report to Home Assistant: {why}; "
                       "it will be retried", file=sys.stderr)

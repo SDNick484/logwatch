@@ -117,7 +117,7 @@ def test_failure_is_retried_and_logged_once(tmp_path, capsys):
     config, state, seen = _config(tmp_path), _state(tmp_path), []
     mark_report(state, "digest", _report(tmp_path), NOW, "low")
     http = _client([500, 500], seen)
-    assert [publish_pending(config, state, ENV, http) for _ in range(3)] == [0, 0, 1]
+    assert [publish_pending(config, state, ENV, http, now=1000.0 + 60 * i) for i in range(3)] == [0, 0, 1]
     err = capsys.readouterr().err
     assert len(err.splitlines()) == 1 and "digest" in err and "500" in err
 
@@ -180,3 +180,23 @@ def test_one_kind_failing_does_not_stop_the_other(tmp_path):
 
 def test_report_url(tmp_path):
     assert report_url(_config(tmp_path)) == "/logwatch-reports"
+
+
+def test_a_failed_publish_waits_a_minute_before_the_next_try(tmp_path):
+    # the service calls this on every pass of its loop: a Home Assistant that is down must not be hammered,
+    # and must not hold each pass up for a timeout
+    config, state, seen = _config(tmp_path), _state(tmp_path), []
+    mark_report(state, "digest", _report(tmp_path), NOW, "low")
+    http = _client([500], seen)
+    assert publish_pending(config, state, ENV, http, now=1000.0) == 0
+    assert publish_pending(config, state, ENV, http, now=1030.0) == 0 and len(seen) == 1
+    assert publish_pending(config, state, ENV, http, now=1060.0) == 1 and len(seen) == 2
+
+
+def test_a_newer_report_does_not_wait_for_the_old_one_s_retry(tmp_path):
+    config, state, seen = _config(tmp_path), _state(tmp_path), []
+    http = _client([500], seen)
+    mark_report(state, "digest", _report(tmp_path, "a.md", "# a\n"), NOW, "low")
+    assert publish_pending(config, state, ENV, http, now=1000.0) == 0
+    mark_report(state, "digest", _report(tmp_path, "b.md", "# b\n"), NOW, "low")
+    assert publish_pending(config, state, ENV, http, now=1001.0) == 1
