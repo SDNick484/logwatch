@@ -4,6 +4,8 @@
 - [`log_watcher_plan_phase1.md`](log_watcher_plan_phase1.md): the Phase 1 build plan.
 - [`phase2-design.md`](phase2-design.md): the Phase 2 design, the persistent, governed investigator, with the decisions taken during the build and the known limitations.
 - [`phase2-plan.md`](phase2-plan.md): the Phase 2 build plan.
+- [`superpowers/specs/2026-12-08-ha-report-view-design.md`](superpowers/specs/2026-12-08-ha-report-view-design.md): reading the latest reports in Home Assistant from the notification.
+- [`superpowers/plans/2026-12-08-ha-report-view.md`](superpowers/plans/2026-12-08-ha-report-view.md): its build plan.
 
 Decisions taken after the design draft:
 

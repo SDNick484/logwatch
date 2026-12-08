@@ -172,6 +172,133 @@ It edits the config as text, so your comments and layout stay. If the layout is 
 cannot edit safely (flow style such as `sources: [...]`), it writes nothing and prints the
 entries to paste by hand.
 
+## Read reports in Home Assistant (optional)
+
+The digest notification ends with a file path on this host, which is no use on a phone. With this
+turned on, logwatch also sends the latest digest and the latest investigation report to Home
+Assistant, a dashboard shows them, and tapping the notification opens that dashboard in the Home
+Assistant app. The digest notification also lists its findings as `severity  rule · source: count`.
+
+What it does not do: there is no history (one digest, one investigation), and nothing in Home
+Assistant can act on logwatch. logwatch still opens no port.
+
+How it travels: logwatch posts the markdown to a Home Assistant webhook. A webhook needs no token,
+so the notifier's Home Assistant user needs no extra rights and can stay non-admin. The trade-off is
+that the webhook id is the only credential. Anyone on the LAN who learns it can replace the report
+that the dashboard shows; they cannot read it or do anything else. `local_only: true` keeps the
+webhook off any tunnel or cloud relay. Redacted log excerpts are held in Home Assistant, including
+its recorder history, once this is on.
+
+### 1. Pick a webhook id
+
+```sh
+openssl rand -hex 32
+```
+
+Use letters, digits, `-` and `_` only. It goes in two places and nowhere else: Home Assistant's
+`secrets.yaml` and `/etc/conf.d/logwatch`.
+
+### 2. Home Assistant: two sensors
+
+In `secrets.yaml`, the id with the report kind appended:
+
+```yaml
+logwatch_report_webhook_digest: "<id>-digest"
+logwatch_report_webhook_investigation: "<id>-investigation"
+```
+
+In `configuration.yaml` (trigger-based template sensors with attributes have no UI form). Keep a
+copy of the file first, check the configuration, then reload template entities:
+
+```yaml
+template:
+  - triggers:
+      - trigger: webhook
+        webhook_id: !secret logwatch_report_webhook_digest
+        allowed_methods: [POST]
+        local_only: true
+    sensor:
+      - name: Logwatch digest
+        unique_id: logwatch_digest
+        state: "{{ trigger.json.generated }}"
+        attributes:
+          markdown: "{{ trigger.json.markdown }}"
+          severity: "{{ trigger.json.severity }}"
+  - triggers:
+      - trigger: webhook
+        webhook_id: !secret logwatch_report_webhook_investigation
+        allowed_methods: [POST]
+        local_only: true
+    sensor:
+      - name: Logwatch investigation
+        unique_id: logwatch_investigation
+        state: "{{ trigger.json.generated }}"
+        attributes:
+          markdown: "{{ trigger.json.markdown }}"
+          severity: "{{ trigger.json.severity }}"
+```
+
+The entity ids must come out as `sensor.logwatch_digest` and `sensor.logwatch_investigation`. Home
+Assistant restores these sensors across its own restarts, so logwatch does not send a report twice.
+
+### 3. Home Assistant: the dashboard
+
+Add a dashboard with the URL `logwatch-reports`, visible to admins only, and two Markdown cards:
+
+```yaml
+- type: markdown
+  title: Daily digest
+  content: >-
+    *{{ states('sensor.logwatch_digest') }}*
+
+
+    {{ state_attr('sensor.logwatch_digest', 'markdown') }}
+- type: markdown
+  title: Latest investigation
+  content: >-
+    *{{ states('sensor.logwatch_investigation') }}*
+
+
+    {{ state_attr('sensor.logwatch_investigation', 'markdown') }}
+```
+
+The first line of each card is the report's time, so an old report is visibly old.
+
+### 4. logwatch (root)
+
+```sh
+vim /etc/conf.d/logwatch        # export LOGWATCH_HA_REPORT_WEBHOOK="<id>"   (no suffix)
+vim /etc/logwatch/config.yaml   # add the block below under notify:
+```
+
+```yaml
+notify:
+  reports:
+    url: /logwatch-reports
+    webhook_env: LOGWATCH_HA_REPORT_WEBHOOK
+    # max_bytes: 14000
+```
+
+```sh
+run_as_logwatch check-config /etc/logwatch/config.yaml   # the helper from step 5; expect no warnings
+rc-service logwatch restart
+```
+
+`check-config` warns if the variable is not set. The next digest, or an investigation run by hand,
+is the first report to appear. A report longer than `max_bytes` is cut on a line boundary and ends
+with the path of the full file; findings come first, so it is the cluster table that is cut.
+
+### 5. Check that log text stays text
+
+Reports quote log lines, and log lines are written by strangers. logwatch escapes them, but the
+dashboard card is the last line of defence and its rules are Home Assistant's, so look once: open
+the dashboard after a digest that quotes real requests and confirm that nothing in a sample shows
+up as a link, an image, a banner, or a computed value.
+
+If Home Assistant is down, logwatch says so once in `/var/log/logwatch/error.log` and tries again
+each minute; the notification is sent either way. To turn this off, remove the `reports:` block and
+restart. To change the webhook id, change it in both places and restart both.
+
 ## The investigator (optional)
 
 Off unless the config has an `investigator:` block with `enabled: true` (the example config has it
