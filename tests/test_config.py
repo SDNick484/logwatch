@@ -310,3 +310,30 @@ def test_reports_needs_webhook_env(tmp_path):
 def test_reports_rejects_unknown_keys(tmp_path):
     with pytest.raises(ConfigError, match="webhook_id"):
         load_config(_with_reports(tmp_path, webhook_id="abc"))
+
+
+# -- keys in the wrong place --------------------------------------------------------------
+
+from logwatch.config import misplaced_keys  # noqa: E402
+
+
+def test_example_has_no_misplaced_keys():
+    assert misplaced_keys(EXAMPLE) == []
+
+
+def test_reports_at_the_top_level_is_named_with_where_it_belongs(tmp_path):
+    p = _write(tmp_path, lambda d: d.update(reports={"url": "/logwatch-reports", "webhook_env": "HOOK"}))
+    assert misplaced_keys(p) == ["'reports' is not a top-level key; it belongs under notify:"]
+
+
+def test_unknown_keys_are_listed_at_both_levels(tmp_path):
+    def mutate(d):
+        d["digest_tme"] = "07:00"
+        d["notify"]["report"] = {"url": "/x"}
+    p = _write(tmp_path, mutate)
+    assert misplaced_keys(p) == ["unknown top-level key 'digest_tme'", "unknown key 'report' under notify:"]
+
+
+def test_misplaced_keys_still_load(tmp_path):
+    p = _write(tmp_path, lambda d: d.update(reports={"url": "/x", "webhook_env": "HOOK"}))
+    assert load_config(p).notify.reports is None  # a warning, not an error: existing configs keep working

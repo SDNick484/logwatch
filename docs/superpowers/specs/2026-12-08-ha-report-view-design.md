@@ -150,6 +150,26 @@ Logwatch
   entities needs a `recorder:` YAML edit and can be added later.
 - The `Report: <path>` line stays in the notification.
 
+### Acceptance (2026-12-09, on the live Home Assistant)
+
+- Delivery: both sensors filled from the webhook and kept their reports across a Home Assistant restart.
+- Hostile input: the digest from `fixtures/injection-line` and the report from
+  `fixtures/investigate-injection`, each with the six hostile lines in prose (`report._plain`) and in code
+  spans (`report._code`), showed as literal text on desktop and in the phone app: no evaluated template,
+  no alert, no banner, no image, no live link. The `markdown` attribute stayed a string. No escaping change.
+- Size: a 13,915 byte report was stored with no recorder warning. `max_bytes` stays at 14000.
+- Phone: tapping a digest and an investigation notification opened the dashboard at home and over
+  cellular. The wide cluster table scrolls sideways once the dashboard has a single view.
+- What acceptance found, fixed in the same branch:
+  - `notify.base_url` must be the LAN address. Through a tunnel, `local_only` drops the post and Home
+    Assistant still answers 200. The install guide now says so up front.
+  - A `reports:` block at the top level loaded without complaint and left publishing off. `check-config`
+    now warns about unknown keys at the top level and under `notify:`.
+  - `logwatch once digest` sent the notification and left publishing to the service. The CLI now
+    publishes before it notifies, as the service loop does.
+  - The digest card showed local time and the investigation card UTC. Both now show the host's local
+    time to the minute, with its zone.
+
 ## Left to the builder
 
 Migration code, where publish hooks into `runner.py` and `worker.py`, the truncation helper,

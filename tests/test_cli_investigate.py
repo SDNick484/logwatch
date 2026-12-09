@@ -552,3 +552,25 @@ def test_an_empty_source_is_shown_as_a_dash(env, capsys):
     assert " manual  -  " in capsys.readouterr().out.replace("  ", "  ")
     cli.main(["investigations", "show", str(env.config), "1"])
     assert "Source: -." in capsys.readouterr().out
+
+
+def test_once_publishes_reports_before_it_sends_notifications(tmp_path, monkeypatch):
+    """A notification links to its report, so the report must reach Home Assistant first."""
+    from logwatch import cli
+    calls: list[str] = []
+    monkeypatch.setattr(cli, "publish_pending", lambda config, state: calls.append("publish") or 0)
+    monkeypatch.setattr(cli, "flush", lambda state, notifier: calls.append("flush") or 0)
+    monkeypatch.setattr(cli, "build_runtime", lambda config: type("RT", (), {"notifier": None, "probe": None})())
+    monkeypatch.setattr(cli, "tier1_cycle", lambda *a: None)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"""
+state_dir: {tmp_path}/state
+report_dir: {tmp_path}/reports
+rules_path: {tmp_path}/rules.yaml
+llm: {{base_url: "http://llm.example", model: m, api_key_env: K}}
+notify: {{base_url: "http://ha.example", token_env: T, service: svc}}
+sources: [{{name: app, service: app}}]
+""")
+    (tmp_path / "state").mkdir()
+    assert cli._once("tier1", str(cfg)) == 0
+    assert calls == ["publish", "flush"]

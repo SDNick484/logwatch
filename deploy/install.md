@@ -190,6 +190,12 @@ that the dashboard shows; they cannot read it or do anything else. `local_only: 
 webhook off any tunnel or cloud relay. Redacted log excerpts are held in Home Assistant, including
 its recorder history, once this is on.
 
+Before you start: `notify.base_url` must reach Home Assistant directly on the LAN, for example
+`https://ha.lan.example.com` or `http://192.0.2.10:8123`, not a public hostname that goes through a
+tunnel or proxy. The webhooks are `local_only`, so Home Assistant drops a post that arrives through a
+tunnel and still answers `200`. If your `base_url` is a public hostname today, change it to the LAN
+address first; notifications work the same way over the LAN, and the token no longer leaves it.
+
 ### 1. Pick a webhook id
 
 ```sh
@@ -269,12 +275,14 @@ The first line of each card is the report's time, so an old report is visibly ol
 
 ```sh
 vim /etc/conf.d/logwatch        # export LOGWATCH_HA_REPORT_WEBHOOK="<id>"   (no suffix)
-vim /etc/logwatch/config.yaml   # add the block below under notify:
+vim /etc/logwatch/config.yaml   # add the block below inside notify:, not at the top level
 ```
 
 ```yaml
 notify:
-  reports:
+  base_url: https://ha.lan.example.com   # already there; the LAN address, see above
+  # token_env and service stay as they are
+  reports:                                # two spaces in, like service:
     url: /logwatch-reports
     webhook_env: LOGWATCH_HA_REPORT_WEBHOOK
     # max_bytes: 14000
@@ -285,7 +293,8 @@ run_as_logwatch check-config /etc/logwatch/config.yaml   # the helper from step 
 rc-service logwatch restart
 ```
 
-`check-config` warns if the variable is not set. The next digest, or an investigation run by hand,
+`check-config` warns if the variable is not set, and warns if `reports:` sits at the top level,
+where logwatch ignores it. The next digest, or an investigation run by hand,
 is the first report to appear. A report longer than `max_bytes` is cut on a line boundary and ends
 with the path of the full file; findings come first, so it is the cluster table that is cut. Keep `max_bytes` near the default unless you have checked that Home
 Assistant's recorder accepts a larger attribute.
@@ -306,12 +315,29 @@ report. So test the path once, from this host:
     "http://homeassistant.example:8123/api/webhook/${LOGWATCH_HA_REPORT_WEBHOOK}-digest" )
 ```
 
-Use your own `notify.base_url`. The Daily digest card must now read "test" and "It works."; a
-`200` alone proves nothing. Repeat with `investigation` in both places. The next real report
+Use your own `notify.base_url`, without a trailing `/`. The Daily digest card must now read "test"
+and "It works."; a `200` alone proves nothing. Repeat with `investigation` in both places. The next real report
 replaces the test. If a card ever shows an older time than its notification, repeat this check.
 
-`logwatch once digest` records its report but does not send it; the running service does, within
-a few seconds.
+If the card does not change, compare the two copies of the id without printing either. On this host:
+
+```sh
+( set -a; . /etc/conf.d/logwatch; set +a
+  printf '%s' "${LOGWATCH_HA_REPORT_WEBHOOK}-digest" | sha256sum | cut -c1-12 )
+```
+
+and in Home Assistant (Terminal & SSH app):
+
+```sh
+grep logwatch_report_webhook_digest /config/secrets.yaml | sed -E 's/.*: *"?([^"]*)"?.*/\1/' |
+  tr -d '\n' | sha256sum | cut -c1-12
+```
+
+The two must match. After changing `secrets.yaml`, reload Template entities, or Home Assistant keeps
+the old id.
+
+`logwatch once digest` and `logwatch investigate` publish their report before they send the
+notification, as the running service does.
 
 ### 6. Check that log text stays text
 

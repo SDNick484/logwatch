@@ -58,6 +58,17 @@ def cap_markdown(markdown: str, max_bytes: int, path: str) -> str:
     return "".join(kept) + trailer
 
 
+def _shown_time(generated: str) -> str:
+    """The report's time as the card shows it: this host's local time, to the minute, with its zone.
+
+    The digest records local time and the investigator records UTC; the reader should not have to convert.
+    """
+    try:
+        return datetime.fromisoformat(generated).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    except ValueError:
+        return generated
+
+
 def _send(config: Config, kind: str, pending: str, webhook: str | None, http: httpx.Client) -> str | None:
     """Post one report. Returns None on success, else a short reason that is safe to print."""
     reports = config.notify.reports
@@ -74,7 +85,7 @@ def _send(config: Config, kind: str, pending: str, webhook: str | None, http: ht
         return f"cannot read the report: {e.strerror}"
     except (ValueError, KeyError, TypeError):
         return "the recorded report is not readable"
-    body = {"kind": kind, "generated": str(meta.get("generated", "")), "severity": str(meta.get("severity", "low")),
+    body = {"kind": kind, "generated": _shown_time(str(meta.get("generated", ""))), "severity": str(meta.get("severity", "low")),
             "markdown": cap_markdown(markdown, reports.max_bytes, path)}
     try:
         resp = http.post(f"{config.notify.base_url}/api/webhook/{webhook}-{kind}", json=body, timeout=TIMEOUT_S)

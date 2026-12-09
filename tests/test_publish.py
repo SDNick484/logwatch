@@ -79,7 +79,7 @@ def test_publish_posts_json_to_the_kind_webhook(tmp_path):
     assert request.method == "POST" and str(request.url) == "http://x/api/webhook/SECRET-digest"
     assert "authorization" not in request.headers
     assert json.loads(request.content) == {
-        "kind": "digest", "generated": NOW.isoformat(), "severity": "low",
+        "kind": "digest", "generated": NOW.astimezone().strftime("%Y-%m-%d %H:%M %Z"), "severity": "low",
         "markdown": "# Logwatch digest: 2026-01-01\n\nbody\n",
     }
     assert publish_pending(config, state, ENV, http) == 0 and len(seen) == 1
@@ -200,3 +200,17 @@ def test_a_newer_report_does_not_wait_for_the_old_one_s_retry(tmp_path):
     assert publish_pending(config, state, ENV, http, now=1000.0) == 0
     mark_report(state, "digest", _report(tmp_path, "b.md", "# b\n"), NOW, "low")
     assert publish_pending(config, state, ENV, http, now=1001.0) == 1
+
+
+def test_generated_is_shown_in_local_time_whatever_zone_it_was_recorded_in(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    import time
+    time.tzset()
+    try:
+        config, state, seen = _config(tmp_path), _state(tmp_path), []
+        mark_report(state, "investigation", _report(tmp_path, "inv.md"), NOW, "low")  # recorded in UTC
+        publish_pending(config, state, ENV, _client([], seen))
+        assert json.loads(seen[0].content)["generated"] == "2025-12-31 23:00 PST"
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()

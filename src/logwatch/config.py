@@ -286,6 +286,40 @@ def _reports(raw: Any) -> ReportsConfig:
     return ReportsConfig(url=url, webhook_env=env, max_bytes=max_bytes)
 
 
+TOP_LEVEL_KEYS = frozenset({
+    "sources", "llm", "notify", "cloudflare", "investigator", "state_dir", "report_dir", "rules_path",
+    "tier1_interval_s", "collect_interval_s", "restart_threshold", "restart_window_s", "docker_api_url",
+    "digest_time", "not_watched",
+})
+NOTIFY_KEYS = frozenset({"base_url", "token_env", "service", "reports"})
+
+
+def misplaced_keys(path: Path) -> list[str]:
+    """Keys logwatch ignores: unknown at the top level or under notify:. For check-config to warn about.
+
+    Warnings, not errors, so a config that loads today keeps loading. The case that bit: a `reports:` block
+    at the top level loads fine and leaves publishing silently off.
+    """
+    try:
+        data = yaml.safe_load(Path(path).read_text())
+    except (OSError, yaml.YAMLError):
+        return []  # load_config reports these
+    if not isinstance(data, dict):
+        return []
+    out: list[str] = []
+    for key in data:
+        if key in TOP_LEVEL_KEYS:
+            continue
+        if key in NOTIFY_KEYS:
+            out.append(f"'{key}' is not a top-level key; it belongs under notify:")
+        else:
+            out.append(f"unknown top-level key '{key}'")
+    notify = data.get("notify")
+    if isinstance(notify, dict):
+        out += [f"unknown key '{key}' under notify:" for key in notify if key not in NOTIFY_KEYS]
+    return out
+
+
 def load_config(path: Path) -> Config:
     try:
         data = yaml.safe_load(Path(path).read_text())
