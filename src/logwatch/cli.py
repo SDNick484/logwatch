@@ -15,8 +15,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .config import Config, ConfigError, load_config
+from .config import Config, ConfigError, load_config, misplaced_keys
 from .notify import flush
+from .publish import publish_pending
 from .evaluate import run_live
 from .llm import AnthropicClient, AnthropicToolClient
 from .replay import replay, replay_investigation
@@ -115,6 +116,8 @@ def _check_config(path: str) -> int:
         print(f"logwatch: rules file {config.rules_path}: {e}", file=sys.stderr)
         return 2
     print(f"ok: {len(config.sources)} sources, rules loaded from {config.rules_path}")
+    for problem in misplaced_keys(Path(path)):
+        print(f"warning: {problem} (ignored)")
     for src in config.sources:
         for lf in src.logs:
             if not os.path.lexists(lf.path) and os.access(os.path.dirname(lf.path), os.X_OK):
@@ -122,6 +125,8 @@ def _check_config(path: str) -> int:
             elif not os.access(lf.path, os.R_OK):
                 print(f"warning: cannot read {lf.path} as this user (source {src.name})")
     wanted = [config.notify.token_env]
+    if config.notify.reports is not None:
+        wanted.append(config.notify.reports.webhook_env)
     if config.llm.enabled:
         wanted.append(config.llm.api_key_env)
     if config.cloudflare:
@@ -158,6 +163,8 @@ def _once(cycle: str, path: str) -> int:
             if row is not None:
                 print(f"investigation: {row.status}" + (f"/{row.outcome}" if row.outcome else f": {row.reason}"))
         print(f"{len(ran)} queued investigations run")
+    # Before flush, as in the service loop: a notification links to its report, so the report goes first.
+    publish_pending(config, state)
     delivered = flush(state, rt.notifier)
     print(f"{delivered} notifications delivered, {len(state.outbox_pending())} still queued, {len(state.open_alerts())} alerts open")
     state.close()

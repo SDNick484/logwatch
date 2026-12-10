@@ -280,7 +280,7 @@ def test_migration_runs_once(tmp_path):
     s.close()
     s = _state(tmp_path)
     assert s.get_investigation(a).outcome == ""
-    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 4
     s.close()
 
 
@@ -394,3 +394,36 @@ def test_active_for_source_and_ran_for_signature(tmp_path):
     assert s.active_for_source("other", since) is None
     assert s.active_for_source("app", since).status == "running"
     assert old != sk
+
+
+# -- outbox tap target (schema 4) -------------------------------------------------------
+
+def test_outbox_url_round_trip(tmp_path):
+    s = _state(tmp_path)
+    with_url = s.outbox_put("t", "m", "low", "/v")
+    without = s.outbox_put("t2", "m", "low")
+    assert s.outbox_url(with_url) == "/v"
+    assert s.outbox_url(without) is None
+    assert s.outbox_pending() == [(with_url, "t", "m", "low"), (without, "t2", "m", "low")]
+
+
+def test_schema_3_outbox_migrates(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "s.db"
+    State(path).close()
+    db = sqlite3.connect(path)
+    db.execute("DROP TABLE outbox")  # the outbox as schema 3 created it
+    db.execute("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, "
+               "message TEXT NOT NULL, severity TEXT NOT NULL)")
+    db.execute("INSERT INTO outbox (title, message, severity) VALUES ('old', 'm', 'high')")
+    db.execute("PRAGMA user_version=3")
+    db.commit()
+    db.close()
+
+    s = State(path)
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 4
+    [(id_, title, _, severity)] = s.outbox_pending()
+    assert (title, severity) == ("old", "high") and s.outbox_url(id_) is None
+    assert s.outbox_url(s.outbox_put("new", "m", "low", "/v")) == "/v"
+    s.close()

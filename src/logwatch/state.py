@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, source TEXT NOT NULL,
 CREATE INDEX IF NOT EXISTS events_idx ON events (source, kind, ts);
 CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, ts REAL NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
-    message TEXT NOT NULL, severity TEXT NOT NULL);
+    message TEXT NOT NULL, severity TEXT NOT NULL, url TEXT);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remainder (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS investigations (id INTEGER PRIMARY KEY AUTOINCREMENT, signature TEXT NOT NULL,
@@ -50,7 +50,7 @@ def _in(values: tuple[str, ...]) -> str:
 
 
 # CHECK enums are frozen at table creation; changing an enum needs a table-rebuild migration.
-# schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
+# added in schema version 3: tables created by _migrate for older databases and by _SCHEMA for fresh ones
 _V3_DDL = (
     "CREATE TABLE IF NOT EXISTS access_events (id INTEGER PRIMARY KEY, ts REAL NOT NULL, app TEXT NOT NULL, "
     "action TEXT NOT NULL, address TEXT NOT NULL, country TEXT NOT NULL)",
@@ -150,7 +150,8 @@ def token_count(usage: dict, key: str) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
 
-_SCHEMA_VERSION = 3  # PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd, 3 = access_events + memory
+# PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd, 3 = access_events + memory, 4 = outbox.url
+_SCHEMA_VERSION = 4
 _INV_COLS = (
     "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
     "deadline, alert_id, retry_of, verdict, report_path, transcript_path, input_tokens, output_tokens, cost_usd, note"
@@ -385,10 +386,15 @@ class State:
         self._db.execute("DELETE FROM findings WHERE ts<?", (before.timestamp(),))
 
     # outbox
-    def outbox_put(self, title: str, message: str, severity: str) -> int:
+    def outbox_put(self, title: str, message: str, severity: str, url: str | None = None) -> int:
         return self._db.execute(
-            "INSERT INTO outbox (title, message, severity) VALUES (?,?,?)", (title, message, severity)
+            "INSERT INTO outbox (title, message, severity, url) VALUES (?,?,?,?)", (title, message, severity, url)
         ).lastrowid
+
+    def outbox_url(self, id: int) -> str | None:
+        """Where tapping this notification should lead; None for a plain one."""
+        row = self._db.execute("SELECT url FROM outbox WHERE id=?", (id,)).fetchone()
+        return row[0] if row else None
 
     def outbox_pending(self) -> list[tuple[int, str, str, str]]:
         return list(self._db.execute("SELECT id, title, message, severity FROM outbox ORDER BY id"))
@@ -455,6 +461,9 @@ class State:
             if ver < 3:
                 for ddl in _V3_DDL:
                     self._db.execute(ddl)
+            if ver < 4:
+                if "url" not in {r[1] for r in self._db.execute("PRAGMA table_info(outbox)")}:
+                    self._db.execute("ALTER TABLE outbox ADD COLUMN url TEXT")
             if ver < _SCHEMA_VERSION:
                 self._db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             self._db.execute("COMMIT")

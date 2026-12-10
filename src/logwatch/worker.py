@@ -32,6 +32,7 @@ from .controls import PURPOSE, budget_reason, call_cost_usd, kill_switch_set, sp
 from .investigate import MAX_QUESTION, SYSTEM_PROMPT, InvestigatorDeps, first_message, flags
 from .llm import AnthropicToolClient, LoopLimits, LoopOutcome, run_tool_loop
 from .notify import enqueue
+from .publish import mark_report, report_url
 from .rules import RuleSet
 from .services import OpenRCProbe
 from .state import Investigation, State
@@ -343,6 +344,12 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
         return result
     # The row is finished: from here a failure costs only what failed. Memory and the message are independent.
     try:
+        # Only recorded here: the service publishes it. This process holds no Home Assistant credential.
+        mark_report(state, "investigation", report, start, "low")
+    except Exception as e:  # noqa: BLE001
+        print(f"logwatch: investigation {inv.id}: could not record the report for publishing: {type(e).__name__}: {e}",
+              file=sys.stderr)
+    try:
         rule_names = deps.rules.names() if deps.rules is not None else set()
         row = memory_row(inv, verdict, outcome, rule_names, {s.name for s in config.sources}, start.date().isoformat(),
                          flagged=outbound.flagged)
@@ -353,7 +360,7 @@ def _execute(config: Config, state: State, deps: InvestigatorDeps, inv_id: int, 
     if outcome != "kill_switch":  # the owner stopped it; the report is on disk
         try:
             title, body = render_notification(shown, verdict, outcome, report)
-            enqueue(state, title, body, "low")
+            enqueue(state, title, body, "low", url=report_url(config))
         except Exception as e:  # noqa: BLE001
             print(f"logwatch: investigation {inv.id}: could not queue the notification: {type(e).__name__}: {e}", file=sys.stderr)
     return result

@@ -521,3 +521,54 @@ def test_transcript_write_is_atomic(tmp_path):
     _write_private(path, "new")
     assert path.read_text() == "new" and stat.S_IMODE(path.stat().st_mode) == 0o640
     assert [p.name for p in path.parent.iterdir()] == ["inv-1.json"]
+
+
+# -- reading the report in Home Assistant --------------------------------------------------
+
+def _outbox_urls(state):
+    return [state.outbox_url(id_) for id_, _, _, _ in state.outbox_pending()]
+
+
+def test_finished_investigation_marks_its_report(tmp_path):
+    config, state = setup(tmp_path)
+    _, result = run(config, state, Script(*good()))
+    assert json.loads(state.get_kv("report:pending:investigation")) == {
+        "path": result.report_path, "generated": NOW.isoformat(), "severity": "low"}
+    assert _outbox_urls(state)[-1] is None  # publishing is not configured: a plain notification
+
+
+def test_finished_investigation_links_the_view_when_configured(tmp_path):
+    from dataclasses import replace
+
+    from logwatch.config import ReportsConfig
+
+    config, state = setup(tmp_path)
+    config = replace(config, notify=replace(config.notify, reports=ReportsConfig("/logwatch-reports", "HOOK", 14000)))
+    run(config, state, Script(*good()))
+    (msg,) = messages(state)
+    assert msg[0] == "Investigation: Service down: app" and _outbox_urls(state)[-1] == "/logwatch-reports"
+
+
+def test_kill_switch_report_is_marked_but_still_sends_nothing(tmp_path):
+    stop = tmp_path / "investigator.stop"
+    config, state = setup(tmp_path, kill_file=str(stop))
+
+    def touch_then_read(path, limit):
+        stop.touch()
+        return readlog_windows(path, limit)
+
+    _, result = run(config, state, Script(resp(read_log("t1"), read_log("t2")), *good()), windows=touch_then_read)
+    assert result.outcome == "kill_switch" and messages(state) == []
+    assert json.loads(state.get_kv("report:pending:investigation"))["path"] == result.report_path
+
+
+def test_marking_error_does_not_cost_the_message(tmp_path, monkeypatch):
+    import logwatch.worker as worker
+
+    def boom(*a, **k):
+        raise RuntimeError("kv broke")
+
+    monkeypatch.setattr(worker, "mark_report", boom)
+    config, state = setup(tmp_path)
+    run(config, state, Script(*good()))
+    assert [m[0] for m in messages(state)] == ["Investigation: Service down: app"]

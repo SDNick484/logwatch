@@ -5,6 +5,11 @@
 # Home Assistant long-lived access token (used only to call the notify service)
 export LOGWATCH_HA_TOKEN=""
 
+# Webhook id for publishing reports to Home Assistant (only read when `notify.reports` is set).
+# It is the only thing protecting the webhook: use a long random value (openssl rand -hex 32),
+# and put the same value, with -digest and -investigation appended, in Home Assistant's secrets.yaml.
+export LOGWATCH_HA_REPORT_WEBHOOK=""
+
 # Model API key for the digest. Leave empty to ship digests without model classification.
 export LOGWATCH_LLM_API_KEY=""
 

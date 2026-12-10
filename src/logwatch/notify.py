@@ -12,7 +12,7 @@ MAX_MESSAGE_CHARS = 1000
 
 
 class Notifier(Protocol):
-    def send(self, title: str, message: str, severity: str) -> bool: ...
+    def send(self, title: str, message: str, severity: str, url: str | None = None) -> bool: ...
 
 
 class HomeAssistantNotifier:
@@ -21,12 +21,15 @@ class HomeAssistantNotifier:
         self._token = token
         self._http = http_client or httpx.Client(timeout=10.0)
 
-    def send(self, title: str, message: str, severity: str) -> bool:
+    def send(self, title: str, message: str, severity: str, url: str | None = None) -> bool:
+        payload: dict = {"title": f"[{severity}] {title}", "message": message}
+        if url:
+            payload["data"] = {"url": url, "clickAction": url}  # iOS reads url, Android reads clickAction
         try:
             resp = self._http.post(
                 self._url,
                 headers={"Authorization": f"Bearer {self._token}"},
-                json={"title": f"[{severity}] {title}", "message": message},
+                json=payload,
             )
             return resp.status_code < 300
         except httpx.HTTPError:
@@ -39,16 +42,18 @@ class MemoryNotifier:
     def __init__(self, fail: bool = False):
         self.fail = fail
         self.sent: list[tuple[str, str, str]] = []
+        self.urls: list[str | None] = []
 
-    def send(self, title: str, message: str, severity: str) -> bool:
+    def send(self, title: str, message: str, severity: str, url: str | None = None) -> bool:
         if self.fail:
             return False
         self.sent.append((title, message, severity))
+        self.urls.append(url)
         return True
 
 
-def enqueue(state: State, title: str, message: str, severity: str) -> None:
-    state.outbox_put(title[:MAX_TITLE_CHARS], message[:MAX_MESSAGE_CHARS], severity)
+def enqueue(state: State, title: str, message: str, severity: str, url: str | None = None) -> None:
+    state.outbox_put(title[:MAX_TITLE_CHARS], message[:MAX_MESSAGE_CHARS], severity, url)
 
 
 def flush(state: State, notifier: Notifier) -> int:
@@ -56,7 +61,9 @@ def flush(state: State, notifier: Notifier) -> int:
     delivered = 0
     for id_, title, message, severity in state.outbox_pending():
         try:
-            ok = notifier.send(title, message, severity)
+            url = state.outbox_url(id_)
+            # a plain message goes out as before, so a notifier that knows nothing of links still works
+            ok = notifier.send(title, message, severity) if url is None else notifier.send(title, message, severity, url=url)
         except Exception:  # noqa: BLE001 - a broken notifier must not lose the message
             ok = False
         if not ok:

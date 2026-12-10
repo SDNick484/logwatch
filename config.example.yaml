@@ -56,6 +56,12 @@ notify:
   base_url: http://homeassistant.example:8123
   token_env: LOGWATCH_HA_TOKEN
   service: mobile_app_phone
+  # Optional: read the latest digest and investigation report in Home Assistant, and open them by tapping
+  # the notification. Absent means off. Needs the Home Assistant side set up first; see deploy/install.md.
+  # reports:
+  #   url: /logwatch-reports                    # where a tap leads: a path inside Home Assistant
+  #   webhook_env: LOGWATCH_HA_REPORT_WEBHOOK   # name of the env var holding the webhook id, never the id itself
+  #   max_bytes: 14000                          # cap on the markdown sent per report (1000 to 60000)
 
 cloudflare:                              # optional; remove to disable
   account_id_env: LOGWATCH_CF_ACCOUNT_ID

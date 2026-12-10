@@ -82,6 +82,23 @@ def summarize(
     return top, line
 
 
+MAX_FINDING_LINE = 120
+
+
+def finding_lines(findings: list[Finding], limit: int = 5) -> list[str]:
+    """One short line per finding for the digest notification, highest severity first.
+
+    Only the rule name, the source name, and the count: both names come from the owner's rules and config. The
+    subject and the samples are log text, and a notification travels through the phone vendor's push service.
+    """
+    merged = _merge(findings)
+    lines = [" ".join(f"{m.severity}  {m.rule} · {m.source}: {m.count}".splitlines())[:MAX_FINDING_LINE]
+             for m in merged[:limit]]
+    if len(merged) > limit:
+        lines.append(f"+{len(merged) - limit} more")
+    return lines
+
+
 def _unwatched_section(u: Unwatched) -> list[str]:
     out = ["## Not watched yet", ""]
     for svc in u.services:
