@@ -47,6 +47,7 @@ def test_dry_run_prints_every_step_and_changes_nothing(tmp_path):
         "mkdir -p /etc/logwatch /var/lib/logwatch /var/log/logwatch /opt/logwatch",
         "python3 -m venv /opt/logwatch/venv",
         "/opt/logwatch/venv/bin/pip install",
+        "/opt/logwatch/COMMIT",
         "/etc/logwatch/rules.yaml",
         "suggest-config",
         "/etc/conf.d/logwatch",
@@ -61,6 +62,27 @@ def test_dry_run_prints_every_step_and_changes_nothing(tmp_path):
     assert "+ setfacl" not in out  # log access is opt-in
     assert not Path("/etc/logwatch").exists() or "logwatch" in before
     assert sorted(p.name for p in Path("/etc").iterdir()) == before
+
+
+def test_commit_is_stamped_from_a_checkout_and_removed_otherwise(tmp_path):
+    import shutil
+
+    import pytest
+
+    if shutil.which("git") is None:
+        pytest.skip("no git")
+    (tmp_path / "pyproject.toml").write_text("")
+    out = run("--dry-run", "--src", str(tmp_path)).stdout
+    assert "+ rm -f /opt/logwatch/COMMIT" in out and "will report no commit" in out
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    sha = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    out = run("--dry-run", "--src", str(tmp_path)).stdout
+    assert f"{sha} SDNick484/logwatch > /opt/logwatch/COMMIT" in out
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "pyproject.toml").write_text("")
+    assert "+ rm -f /opt/logwatch/COMMIT" in run("--dry-run", "--src", str(tmp_path / "sub")).stdout  # not its top
 
 
 def test_dry_run_with_grant_shows_setfacl():

@@ -16,6 +16,13 @@ ETC=/etc/logwatch
 CONFD=/etc/conf.d/logwatch
 INITD=/etc/init.d/logwatch
 LW=$VENV/bin/logwatch
+REPO=SDNick484/logwatch
+# On a host deployed by ha-deploy, the program and the service script belong to the deployer.
+ADOPTED=0
+if [ -e "$PREFIX/current" ]; then
+	ADOPTED=1
+	LW=$PREFIX/current/venv/bin/logwatch
+fi
 
 usage() {
 	cat <<EOF
@@ -50,6 +57,13 @@ run() {
 	[ "$DRY_RUN" -eq 1 ] || "$@"
 }
 
+# The commit checked out in $SRC, or nothing when it is not the top of a git checkout.
+source_commit() {
+	_top=$(cd "$SRC" && pwd -P)
+	[ "$(git -c safe.directory="$_top" -C "$_top" rev-parse --show-toplevel 2>/dev/null)" = "$_top" ] || return 0
+	git -c safe.directory="$_top" -C "$_top" rev-parse --verify --quiet HEAD || return 0
+}
+
 if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
 	echo "install.sh: must run as root (or use --dry-run to preview)" >&2
 	exit 1
@@ -75,8 +89,21 @@ run chown logwatch:logwatch /var/lib/logwatch /var/log/logwatch
 run chmod 0750 /var/lib/logwatch /var/log/logwatch
 
 say "Program"
-[ -x "$VENV/bin/python" ] || run python3 -m venv $VENV
-run $VENV/bin/pip install --quiet --upgrade "$SRC"
+if [ "$ADOPTED" -eq 1 ]; then
+	note "deployed by ha-deploy: left the program in $PREFIX/current alone"
+else
+	commit=$(source_commit)
+	[ -x "$VENV/bin/python" ] || run python3 -m venv $VENV
+	run $VENV/bin/pip install --quiet --upgrade "$SRC"
+	# What /healthz reports: the SHA, then owner/name. Only after pip succeeded, and never a stale one.
+	if [ -n "$commit" ]; then
+		run sh -c "printf '%s\n' $commit $REPO > $PREFIX/COMMIT"
+		run chmod 0644 $PREFIX/COMMIT
+	else
+		run rm -f $PREFIX/COMMIT
+		note "$SRC is not a git checkout (or git is missing): /healthz will report no commit"
+	fi
+fi
 
 say "Rules and config"
 if [ ! -e "$ETC/rules.yaml" ]; then
@@ -100,7 +127,7 @@ if [ ! -e "$CONFD" ]; then
 else
 	note "kept your $CONFD"
 fi
-run install -m 0755 "$SRC/deploy/logwatch.initd" $INITD
+[ "$ADOPTED" -eq 1 ] || run install -m 0755 "$SRC/deploy/logwatch.initd" $INITD
 
 say "Log read access"
 if [ "$DRY_RUN" -eq 1 ] && [ ! -x "$LW" ]; then
@@ -145,6 +172,11 @@ fi
 say "Config check (as the logwatch user)"
 run sh -c "set -a; . $CONFD; set +a; exec su logwatch -s /bin/sh -c '$LW check-config $ETC/config.yaml'" ||
 	note "check-config reported a problem (see above); fix it before starting"
+
+if [ "$ADOPTED" -eq 1 ]; then
+	say "Done. ha-deploy deploys the program and the service script on this host."
+	exit 0
+fi
 
 cat <<EOF
 

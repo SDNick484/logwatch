@@ -24,12 +24,22 @@ jobs:
       - run: pip install -e '.[dev]'
       - run: pytest -q
 
-  # The deployment target is Alpine, where /bin/sh is busybox ash, not dash.
+  # The deployment target is Alpine, where /bin/sh is busybox ash, not dash. No `name:` on this job or
+  # on `release`: the deploy host's registry requires both by check name, and splits its list on commas.
   alpine:
-    name: pytest (Alpine, busybox sh)
     runs-on: ubuntu-latest
     container: python:3.14-alpine
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: pip install -e '.[dev]'
       - run: pytest -q
+
+  # A real adopt, deploy, and rollback with the pinned ha-deploy, in the deploy host's Alpine release
+  # (deploy/release/rehearse.sh). The deployer only deploys commits whose checks passed, so this job
+  # keeps a broken build, manifest, or init script off the host.
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker run --rm -v "$PWD:/src:ro" alpine:3.24 sh /src/deploy/release/rehearse.sh

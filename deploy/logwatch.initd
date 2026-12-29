@@ -1,19 +1,28 @@
 #!/sbin/openrc-run
-# OpenRC service for logwatch. Install as /etc/init.d/logwatch (mode 0755).
+# OpenRC service for logwatch. Installed as /etc/init.d/logwatch (mode 0755) by deploy/install.sh,
+# and by ha-deploy's release mode (deploy/app.toml names it).
 # Secrets are exported from /etc/conf.d/logwatch, which OpenRC sources automatically.
 
 name="logwatch"
 description="Read-only service and log watcher"
 
 supervisor="supervise-daemon"
-command="/opt/logwatch/venv/bin/logwatch"
-command_args="run /etc/logwatch/config.yaml"
+# Under release mode the code is the release that /opt/logwatch/current points at; after a plain
+# install it is in /opt/logwatch itself.
+if [ -x /opt/logwatch/current/venv/bin/python ]; then
+	command="/opt/logwatch/current/venv/bin/python"
+else
+	command="/opt/logwatch/venv/bin/python"
+fi
+command_args="-m logwatch run /etc/logwatch/config.yaml"
+directory="/"  # python -m also looks for modules in the directory it starts in
 command_user="logwatch:logwatch"
 output_log="/var/log/logwatch/output.log"
 error_log="/var/log/logwatch/error.log"
 respawn_delay=10
 respawn_max=5
 respawn_period=300
+export LOGWATCH_HEALTH_PORT  # reaches the daemon even if conf.d leaves out `export`
 
 depend() {
 	need localmount

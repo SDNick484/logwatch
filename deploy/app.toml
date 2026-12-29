@@ -1,0 +1,34 @@
+# What ha-deploy's release mode needs to deploy this repo on every green merge to main
+# (https://github.com/SDNick484/ha-deploy, docs/contract.md). Nothing here is host specific: the
+# health URL (the host's own LOGWATCH_HEALTH_PORT) and the pins this file must stay inside are in
+# the deploy host's own registry. deploy/release/rehearse.sh (the CI `release` job) runs a real
+# adopt, deploy, and rollback with it; tests/test_manifest.py checks it offline.
+schema = 1
+service_user = "logwatch"
+services = ["logwatch"]
+# python3 builds and runs the venv; it carries ensurepip, so the build needs no py3-pip.
+apk_packages = ["python3"]
+# The state database (logwatch.db, migrated when the service starts, so no `migrate`), the reports,
+# and the model transcripts in audit/, which only ever grow and stay out of the snapshots.
+data_dirs = ["/var/lib/logwatch"]
+snapshot_exclude = ["/var/lib/logwatch/audit"]
+build = ["sh", "deploy/release/build.sh"]
+# Changes to these alone don't change what runs, so they don't need a deploy. Exact repo paths.
+# deploy/update-sources.sh and deploy/log-access.sh are not here: a release ships them.
+ignore_paths = [
+    ".github",
+    ".gitignore",
+    "README.md",
+    "config.example.yaml",
+    "deploy/install.md",
+    "deploy/install.sh",
+    "deploy/logwatch.confd.example",
+    "deploy/probe-notes.md",
+    "deploy/release/rehearse.sh",
+    "docs",
+    "fixtures",
+    "tests",
+]
+
+[init_scripts]
+logwatch = "deploy/logwatch.initd"

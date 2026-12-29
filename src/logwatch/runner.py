@@ -20,6 +20,7 @@ from .cloudflare import fetch_access_events
 from .cluster import Cluster, cluster
 from .config import Config, ConfigError
 from .events import Event
+from .health import start_health
 from .intake import cluster_trigger, finding_trigger, trigger
 from .investigate import InvestigatorDeps, enabled as investigator_enabled
 from .llm import AnthropicClient, Classification, LLMClient, classify
@@ -314,13 +315,19 @@ def run_forever(config: Config, config_path: str) -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
 
+    # Only now: the config, the rules, and the database have all loaded, so an answer means this code can run.
+    health = start_health(config.tier1_interval_s, os.environ)
     if supervisor is not None:
         _safe("recover", supervisor.recover)  # before the first pass
     try:
         while not stop.is_set():
             service.tick(time.monotonic())
+            if health is not None:
+                health.passed()
             stop.wait(5)
     finally:
+        if health is not None:
+            health.close()
         if supervisor is not None:
             _safe("shutdown", supervisor.shutdown)  # the child first, so a stop leaves no orphan
         state.close()
