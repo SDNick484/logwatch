@@ -21,3 +21,7 @@ export LOGWATCH_INVESTIGATOR_API_KEY=""
 # "Access: Audit Logs Read". Leave empty to skip Access logs.
 export LOGWATCH_CF_ACCOUNT_ID=""
 export LOGWATCH_CF_TOKEN=""
+
+# A free port on this host for GET /healthz, bound to 127.0.0.1 only. Leave empty for no listener.
+# Needed for ha-deploy (README, "Continuous deployment"): it reports the running commit, nothing else.
+export LOGWATCH_HEALTH_PORT=""

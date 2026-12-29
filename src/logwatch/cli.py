@@ -19,6 +19,7 @@ from .config import Config, ConfigError, load_config, misplaced_keys
 from .notify import flush
 from .publish import publish_pending
 from .evaluate import run_live
+from .health import health_port
 from .llm import AnthropicClient, AnthropicToolClient
 from .replay import replay, replay_investigation
 from .rules import RuleSet
@@ -28,6 +29,7 @@ from .investigate import (
     MAX_QUESTION, ManualError, _tty, alert_request, check_question, check_target, enabled as investigator_enabled,
     manual_request, render_cli, render_skipped,
 )
+from .release import command
 from .report import NOTE_WARNING
 from .verdict import MAX_CAUSE, MAX_QUOTE, MAX_STEP, CallRecord
 from .runner import build_runtime, collect_cycle, digest_cycle, run_forever
@@ -136,6 +138,10 @@ def _check_config(path: str) -> int:
     for name in wanted:
         if not os.environ.get(name):
             print(f"warning: environment variable {name} is not set")
+    try:
+        health_port(os.environ)
+    except ValueError as e:
+        print(f"warning: {e}; the health listener would stay off")
     return 0
 
 
@@ -195,7 +201,7 @@ def _eval(args: argparse.Namespace) -> int:
         print("logwatch: eval needs --max-usd set to a positive dollar amount and --runs of at least 1", file=sys.stderr)
         return 2
     if os.geteuid() == 0:
-        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "eval", args.config, "--live",
+        return _refuse_root([command(), "eval", args.config, "--live",
                              "--runs", str(args.runs), "--max-usd", str(args.max_usd)], "eval")
     prices = (args.tier2_price_in, args.tier2_price_out)
     if not all(math.isfinite(p) and p >= 0 for p in prices):
@@ -325,7 +331,7 @@ def _investigate(args: argparse.Namespace) -> int:
     if os.geteuid() == 0:
         target = ["--alert", str(args.alert)] if args.alert is not None else (
             ["--source", args.source] if args.source else ["--cluster", args.cluster])
-        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "investigate", args.config, *target])
+        return _refuse_root([command(), "investigate", args.config, *target])
     state = None
     inv_id = None
     try:
@@ -414,7 +420,7 @@ def _investigations(args: argparse.Namespace) -> int:
         tail = [args.config] + (["--status", args.status] if getattr(args, "status", None) else []) \
             + (["--days", str(args.days)] if getattr(args, "days", None) is not None and args.action == "list" else []) \
             + ([str(args.id)] if args.action == "show" else [])
-        return _refuse_root(["/opt/logwatch/venv/bin/logwatch", "investigations", args.action, *tail], f"investigations {args.action}")
+        return _refuse_root([command(), "investigations", args.action, *tail], f"investigations {args.action}")
     state = None
     try:
         _, state = _open_state(args)

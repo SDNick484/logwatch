@@ -10,12 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config, LogFile
+from .release import script_dir
 from .suggest import suggest_sources
 
 RUN_DIR = Path("/run/openrc")
 INITD_DIR = Path("/etc/init.d")
 OWN_LOG_DIR = "/var/log/logwatch"
-UPDATE_HINT = "sh /opt/logwatch/src/deploy/update-sources.sh"
+UPDATE_HINT = f"sh {script_dir()}/update-sources.sh"
 
 
 @dataclass(frozen=True)

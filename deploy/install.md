@@ -44,6 +44,8 @@ apk add python3 git
 git clone https://github.com/SDNick484/logwatch /opt/logwatch/src
 python3 -m venv /opt/logwatch/venv
 /opt/logwatch/venv/bin/pip install /opt/logwatch/src
+# the commit /healthz reports, if you turn it on in step 4
+{ git -C /opt/logwatch/src rev-parse HEAD; echo SDNick484/logwatch; } > /opt/logwatch/COMMIT
 ```
 
 ## 2. Config and rules (root)
@@ -102,6 +104,11 @@ vim /etc/conf.d/logwatch
   "Enable the investigator" below. If you installed before this existed, add the line
   `export LOGWATCH_INVESTIGATOR_API_KEY=""` to `/etc/conf.d/logwatch` yourself: the installer never
   overwrites an existing secrets file or config.
+- **Health port** (`LOGWATCH_HEALTH_PORT`, optional, not a secret): a free port on this host. With it
+  set, the service answers `GET /healthz` on `127.0.0.1` only, with `{"status": "ok", "commit": "<sha>"}`,
+  or a 503 with `"status": "stale"` when the watch loop has not finished a pass within three
+  `tier1_interval_s` (at least a minute). It says nothing about what is watched or what was seen. If the
+  port is taken or not a number, the service says so in its error log and keeps watching without it.
 
 ## 5. Check before starting (root shell, runs as logwatch)
 
@@ -181,7 +188,7 @@ Assistant app. With it on, the digest notification also lists its findings as
 `severity  rule · source: count`: names and counts only, never log text.
 
 What it does not do: there is no history (one digest, one investigation), and nothing in Home
-Assistant can act on logwatch. logwatch still opens no port.
+Assistant can act on logwatch. logwatch opens no port for this.
 
 How it travels: logwatch posts the markdown to a Home Assistant webhook. A webhook needs no token,
 so the notifier's Home Assistant user needs no extra rights and can stay non-admin. The trade-off is
@@ -691,12 +698,16 @@ The audit and report directories are not pruned automatically.
 
 ## Upgrade
 
-Run it as one command, so a failed pull stops before `pip` reinstalls the old checkout and
+On a host that ha-deploy deploys to, there is nothing to run: see "Continuous deployment" in the
+README. There, use `/opt/logwatch/current/venv/bin/logwatch` and `/opt/logwatch/current/deploy/` where
+this page says `/opt/logwatch/venv/bin/logwatch` and `/opt/logwatch/src/deploy/`.
+
+Run it as one command, so a failed pull stops before the installer reinstalls the old checkout and
 the restart brings the old code back up:
 
 ```sh
 git -C /opt/logwatch/src pull --ff-only &&
-  /opt/logwatch/venv/bin/pip install /opt/logwatch/src &&
+  sh /opt/logwatch/src/deploy/install.sh &&
   git -C /opt/logwatch/src log --oneline -1 &&
   rc-service logwatch restart
 ```

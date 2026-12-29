@@ -11,6 +11,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CONF=/etc/logwatch/config.yaml
 CONFD=/etc/conf.d/logwatch
 LW=/opt/logwatch/venv/bin/logwatch
+# On a host deployed by ha-deploy the program is the current release.
+[ ! -e /opt/logwatch/current ] || LW=/opt/logwatch/current/venv/bin/logwatch
 
 usage() {
 	cat <<EOF
