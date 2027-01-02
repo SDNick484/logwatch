@@ -16,6 +16,7 @@ import json
 
 import httpx
 
+from .approvals import Approver, offer
 from .cloudflare import fetch_access_events
 from .cluster import Cluster, cluster
 from .config import Config, ConfigError
@@ -98,15 +99,19 @@ def _scan_unwatched(scan: Scan | None) -> Unwatched | None:
         return None
 
 
-def _nudge_unwatched(state: State, unwatched: Unwatched, forget: bool = True) -> None:
+def _nudge_unwatched(config: Config, state: State, unwatched: Unwatched, now: datetime, forget: bool = True) -> None:
     """The first-seen notice: one per newly unwatched service or log, not one per day.
 
     `forget` drops the items this scan no longer finds, so they are announced again if they return.
     A scan run in the middle of a deploy passes False: a service may be down just then.
+    With `approvals:` set, items get a notice each, with Watch and Ignore on it (approvals.offer).
     """
     keys = unwatched.keys()
     told = set(json.loads(state.get_kv("unwatched:notified") or "[]"))
-    fresh = [label for key, label in zip(keys, unwatched.labels()) if key not in told]
+    new = [key for key in keys if key not in told]
+    if new and config.approvals is not None:
+        new = offer(config, state, unwatched, new, now)
+    fresh = [label for key, label in zip(keys, unwatched.labels()) if key in new]
     if fresh:
         shown = ", ".join(fresh[:5]) + (f" and {len(fresh) - 5} more" if len(fresh) > 5 else "")
         enqueue(state, "Not watched yet", f"{shown}. To add them, run as root: {UPDATE_HINT}", "low")
@@ -114,7 +119,7 @@ def _nudge_unwatched(state: State, unwatched: Unwatched, forget: bool = True) ->
     state.set_kv("unwatched:notified", json.dumps(sorted(keep)))
 
 
-def adopt_cycle(config: Config, state: State, scan: Scan | None) -> None:
+def adopt_cycle(config: Config, state: State, scan: Scan | None, now: datetime | None = None) -> None:
     """Look for unwatched services as soon as the deploy tool adds or adopts an app.
 
     Off without `deploy_status_dir`. The first good read only records what is there.
@@ -140,7 +145,7 @@ def adopt_cycle(config: Config, state: State, scan: Scan | None) -> None:
             unwatched = _scan_unwatched(scan)
             if unwatched is None:
                 return  # not recorded, so the next cycle tries again
-            _nudge_unwatched(state, unwatched, forget=False)
+            _nudge_unwatched(config, state, unwatched, now or datetime.now(timezone.utc), forget=False)
     current = json.dumps(projects, sort_keys=True)
     if current != stored:
         state.set_kv(DEPLOY_SEEN, current)
@@ -193,6 +198,7 @@ def _prune(config: Config, state: State, now: datetime) -> None:
     state.prune_usage(now - timedelta(days=90))
     state.prune_alert_log(now - timedelta(days=30))
     state.prune_access_events(now - timedelta(days=7))
+    state.prune_approvals(now - timedelta(days=30))
 
 
 def digest_cycle(
@@ -223,7 +229,8 @@ def digest_cycle(
     report_dir.mkdir(parents=True, exist_ok=True)
     path = report_dir / f"digest-{day}.md"
     unwatched = _scan_unwatched(scan)
-    path.write_text(render_digest(findings, clusters, classifications, now, unwatched, investigations, spent))
+    answered = _guard("listing answered notices", lambda: state.answered_since(since))
+    path.write_text(render_digest(findings, clusters, classifications, now, unwatched, investigations, spent, answered))
 
     severity, counts = summarize(findings, clusters, classifications)
     note = "" if classifications is not None else " Model classification was unavailable."
@@ -233,7 +240,7 @@ def digest_cycle(
     message = "\n".join([f"{counts}{note}", *lines, f"Report: {path}"]) if lines else f"{counts}{note} Report: {path}"
     enqueue(state, "Daily digest", message, severity, url=report_url(config))
     if unwatched is not None:
-        _nudge_unwatched(state, unwatched)
+        _nudge_unwatched(config, state, unwatched, now)
     state.set_kv("digest:last", now.isoformat())
     state.prune_findings(now - timedelta(days=7))
     _guard("pruning", lambda: _prune(config, state, now))
@@ -255,6 +262,7 @@ class Runtime:
     cf_fetch: CfFetch | None
     scan: Scan | None = None
     investigator: InvestigatorDeps | None = None
+    approver: Approver | None = None  # None: `approvals:` is absent, so nothing reads taps
 
 
 def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtime:
@@ -292,6 +300,7 @@ def build_runtime(config: Config, env: Mapping[str, str] = os.environ) -> Runtim
         cf_fetch=cf_fetch,
         scan=lambda: find_unwatched(config),
         investigator=investigator,
+        approver=Approver(config, token) if config.approvals is not None else None,
     )
 
 
@@ -328,7 +337,9 @@ class Service:
         if mono - self._last_tier1 >= config.tier1_interval_s:
             self._last_tier1 = mono
             _safe("tier1", lambda: tier1_cycle(config, state, rt.probe, now))
-            _safe("deploy status", lambda: adopt_cycle(config, state, rt.scan))
+            _safe("deploy status", lambda: adopt_cycle(config, state, rt.scan, now))
+            if rt.approver is not None:
+                _safe("approvals", lambda: rt.approver.cycle(state, now))
         if mono - self._last_collect >= config.collect_interval_s:
             self._last_collect = mono
             _safe("collect", lambda: collect_cycle(config, state, rt.rules, now, rt.cf_fetch))

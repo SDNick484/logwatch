@@ -280,7 +280,7 @@ def test_migration_runs_once(tmp_path):
     s.close()
     s = _state(tmp_path)
     assert s.get_investigation(a).outcome == ""
-    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 5
     s.close()
 
 
@@ -422,8 +422,43 @@ def test_schema_3_outbox_migrates(tmp_path):
     db.close()
 
     s = State(path)
-    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert s._db.execute("PRAGMA user_version").fetchone()[0] == 5
     [(id_, title, _, severity)] = s.outbox_pending()
     assert (title, severity) == ("old", "high") and s.outbox_url(id_) is None
     assert s.outbox_url(s.outbox_put("new", "m", "low", "/v")) == "/v"
     s.close()
+
+
+# -- approvals (schema 5) ------------------------------------------------------------------
+
+
+def test_schema_4_migrates_to_actions_and_approvals(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "s.db"
+    State(path).close()
+    db = sqlite3.connect(path)
+    db.executescript("DROP TABLE approvals; DROP TABLE outbox; CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                     "title TEXT NOT NULL, message TEXT NOT NULL, severity TEXT NOT NULL, url TEXT);"
+                     "INSERT INTO outbox (title, message, severity, url) VALUES ('old', 'm', 'high', '/v'); PRAGMA user_version=4;")
+    db.close()
+    s = State(path)
+    [(id_, *_)] = s.outbox_pending()
+    assert s.outbox_url(id_) == "/v" and s.outbox_actions(id_) is None
+    assert s.outbox_actions(s.outbox_put("t", "m", "low", actions=[{"action": "a"}])) == [{"action": "a"}]
+    assert s.has_open_approvals(NOW) is False
+
+
+def test_an_approval_is_used_once_and_only_while_open(tmp_path):
+    s = _state(tmp_path)
+    s.add_approval("t1", "service:a", NOW, NOW + timedelta(days=1))
+    s.add_approval("t2", "service:a", NOW, NOW + timedelta(days=1))  # announced again: the older notice is void
+    assert s.take_approval("t1", "watch", NOW) is None
+    assert s.take_approval("t2", "watch", NOW + timedelta(days=1)) is None
+    assert s.take_approval("t2", "watch", NOW)[0] == "service:a"
+    assert s.take_approval("t2", "ignore", NOW) is None
+    assert s.answered_since(NOW) == [("service:a", "no result was recorded")]
+    s.finish_approval("t2", "watched")
+    assert s.answered_since(NOW) == [("service:a", "watched")] and s.answered_since(NOW + timedelta(seconds=1)) == []
+    s.prune_approvals(NOW + timedelta(days=2))
+    assert s.answered_since(NOW) == []

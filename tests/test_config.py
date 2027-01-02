@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from logwatch.config import ConfigError, load_config
+from logwatch.config import TOP_LEVEL_KEYS, ConfigError, load_config
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config.example.yaml"
@@ -352,3 +352,36 @@ def test_deploy_status_dir(tmp_path):
         path.write_text(base + f"\ndeploy_status_dir: {bad}\n")
         with pytest.raises(ConfigError, match="deploy_status_dir"):
             load_config(path)
+
+
+# -- approvals ------------------------------------------------------------------------------
+
+
+def _with_approvals(tmp_path, block):
+    path = tmp_path / "approvals.yaml"
+    path.write_text("sources: [{name: a, service: a}]\nstate_dir: /s\nreport_dir: /r\nrules_path: /x\n"
+                    "llm: {base_url: http://x, model: m, api_key_env: K}\n"
+                    "notify: {base_url: http://x, token_env: T, service: s}\n" + block)
+    return load_config(path)
+
+
+def test_approvals_are_off_when_absent(tmp_path):
+    assert _with_approvals(tmp_path, "").approvals is None
+
+
+def test_approvals_block(tmp_path):
+    a = _with_approvals(tmp_path, "approvals: {entity: sensor.logwatch_taps}\n").approvals
+    assert (a.entity, a.answer_days) == ("sensor.logwatch_taps", 7)
+    assert _with_approvals(tmp_path, "approvals: {entity: sensor.x, answer_days: 30}\n").approvals.answer_days == 30
+    assert "approvals" in TOP_LEVEL_KEYS
+
+
+@pytest.mark.parametrize("block", [
+    "approvals: true", "approvals: {}", "approvals: {entity: 7}", "approvals: {entity: taps}", "approvals: {entity: sensor.a/../b}",
+    "approvals: {entity: \"sensor.a\\n\"}", "approvals: {entity: 'sensor.a?x=1'}", "approvals: {entity: sensor.a, answer_days: 0}",
+    "approvals: {entity: sensor.a, answer_days: 31}", "approvals: {entity: sensor.a, answer_days: true}",
+    "approvals: {entity: sensor.a, token: x}",
+])
+def test_bad_approvals_block(tmp_path, block):
+    with pytest.raises(ConfigError, match="approvals"):
+        _with_approvals(tmp_path, block + "\n")

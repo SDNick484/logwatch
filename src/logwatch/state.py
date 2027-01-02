@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, source TEXT NOT NULL,
 CREATE INDEX IF NOT EXISTS events_idx ON events (source, kind, ts);
 CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY, ts REAL NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
-    message TEXT NOT NULL, severity TEXT NOT NULL, url TEXT);
+    message TEXT NOT NULL, severity TEXT NOT NULL, url TEXT, actions TEXT);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remainder (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS investigations (id INTEGER PRIMARY KEY AUTOINCREMENT, signature TEXT NOT NULL,
@@ -69,6 +69,12 @@ _V3_DDL = (
     "CREATE INDEX IF NOT EXISTS investigation_memory_idx ON investigation_memory (source, day)",
 )
 _SCHEMA += ";\n".join(_V3_DDL) + ";\n"
+# added in schema version 5: one row per notice that can be answered from a phone. `used` makes a token single-use.
+_V5_DDL = (
+    "CREATE TABLE IF NOT EXISTS approvals (token TEXT PRIMARY KEY, item TEXT NOT NULL, created REAL NOT NULL, "
+    "expires REAL NOT NULL, used REAL, verb TEXT, result TEXT)"
+)
+_SCHEMA += _V5_DDL + ";\n"
 
 
 @dataclass(frozen=True)
@@ -150,8 +156,9 @@ def token_count(usage: dict, key: str) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
 
-# PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd, 3 = access_events + memory, 4 = outbox.url
-_SCHEMA_VERSION = 4
+# PRAGMA user_version: 1 = queue columns, 2 = usage.cost_usd, 3 = access_events + memory, 4 = outbox.url,
+# 5 = outbox.actions + approvals
+_SCHEMA_VERSION = 5
 _INV_COLS = (
     "id, signature, kind, source, title, payload, requested, status, reason, outcome, owner, pid, run_token, "
     "deadline, alert_id, retry_of, verdict, report_path, transcript_path, input_tokens, output_tokens, cost_usd, note"
@@ -386,15 +393,22 @@ class State:
         self._db.execute("DELETE FROM findings WHERE ts<?", (before.timestamp(),))
 
     # outbox
-    def outbox_put(self, title: str, message: str, severity: str, url: str | None = None) -> int:
+    def outbox_put(self, title: str, message: str, severity: str, url: str | None = None,
+                   actions: list[dict] | None = None) -> int:
         return self._db.execute(
-            "INSERT INTO outbox (title, message, severity, url) VALUES (?,?,?,?)", (title, message, severity, url)
+            "INSERT INTO outbox (title, message, severity, url, actions) VALUES (?,?,?,?,?)",
+            (title, message, severity, url, json.dumps(actions) if actions else None),
         ).lastrowid
 
     def outbox_url(self, id: int) -> str | None:
         """Where tapping this notification should lead; None for a plain one."""
         row = self._db.execute("SELECT url FROM outbox WHERE id=?", (id,)).fetchone()
         return row[0] if row else None
+
+    def outbox_actions(self, id: int) -> list[dict] | None:
+        """The buttons on this notification; None for a plain one."""
+        row = self._db.execute("SELECT actions FROM outbox WHERE id=?", (id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
 
     def outbox_pending(self) -> list[tuple[int, str, str, str]]:
         return list(self._db.execute("SELECT id, title, message, severity FROM outbox ORDER BY id"))
@@ -412,6 +426,36 @@ class State:
             "INSERT INTO kv (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, value),
         )
+
+    # approvals: notices that can be answered from a phone
+    def add_approval(self, token: str, item: str, now: datetime, expires: datetime) -> None:
+        self._db.execute("DELETE FROM approvals WHERE item=? AND used IS NULL", (item,))  # the newest notice counts
+        self._db.execute("INSERT INTO approvals (token, item, created, expires) VALUES (?,?,?,?)",
+                         (token, item, now.timestamp(), expires.timestamp()))
+
+    def has_open_approvals(self, now: datetime) -> bool:
+        return self._db.execute("SELECT 1 FROM approvals WHERE used IS NULL AND expires>? LIMIT 1",
+                                (now.timestamp(),)).fetchone() is not None
+
+    def take_approval(self, token: str, verb: str, now: datetime) -> tuple[str, float] | None:
+        """Use the token up. (item, expires) the first time, while it is pending and unexpired; else None."""
+        ts = now.timestamp()
+        if self._db.execute("UPDATE approvals SET used=?, verb=? WHERE token=? AND used IS NULL AND expires>?",
+                            (ts, verb, token, ts)).rowcount != 1:
+            return None
+        return self._db.execute("SELECT item, expires FROM approvals WHERE token=?", (token,)).fetchone()
+
+    def finish_approval(self, token: str, result: str) -> None:
+        self._db.execute("UPDATE approvals SET result=? WHERE token=?", (result, token))
+
+    def answered_since(self, since: datetime) -> list[tuple[str, str]]:
+        """(item, what happened) for each answered notice, oldest first."""
+        return list(self._db.execute(
+            "SELECT item, COALESCE(result, 'no result was recorded') FROM approvals WHERE used>=? ORDER BY used, rowid",
+            (since.timestamp(),)))
+
+    def prune_approvals(self, before: datetime) -> None:
+        self._db.execute("DELETE FROM approvals WHERE expires<?", (before.timestamp(),))
 
     # remainder events held between digests
     def add_remainder(self, events: list[Event]) -> None:
@@ -464,6 +508,10 @@ class State:
             if ver < 4:
                 if "url" not in {r[1] for r in self._db.execute("PRAGMA table_info(outbox)")}:
                     self._db.execute("ALTER TABLE outbox ADD COLUMN url TEXT")
+            if ver < 5:
+                if "actions" not in {r[1] for r in self._db.execute("PRAGMA table_info(outbox)")}:
+                    self._db.execute("ALTER TABLE outbox ADD COLUMN actions TEXT")
+                self._db.execute(_V5_DDL)
             if ver < _SCHEMA_VERSION:
                 self._db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             self._db.execute("COMMIT")

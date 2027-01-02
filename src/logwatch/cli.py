@@ -15,6 +15,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .approvals import HELPER
 from .config import Config, ConfigError, load_config, misplaced_keys
 from .notify import flush
 from .publish import publish_pending
@@ -126,6 +127,8 @@ def _check_config(path: str) -> int:
                 print(f"note: {lf.path} does not exist yet (source {src.name})")
             elif not os.access(lf.path, os.R_OK):
                 print(f"warning: cannot read {lf.path} as this user (source {src.name})")
+    if config.approvals is not None and not os.path.exists(HELPER):
+        print(f"warning: approvals: is set but {HELPER} is not installed; run install.sh --approvals")
     wanted = [config.notify.token_env]
     if config.notify.reports is not None:
         wanted.append(config.notify.reports.webhook_env)

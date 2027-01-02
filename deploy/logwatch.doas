@@ -1,0 +1,4 @@
+# Installed as /etc/doas.d/logwatch.conf (root, 0400) by `install.sh --approvals`. Remove that file to turn approvals off.
+# doas compares `args` word for word, so these are the only two commands the logwatch user may run as root.
+permit nopass logwatch as root cmd /usr/local/sbin/logwatch-root args watch
+permit nopass logwatch as root cmd /usr/local/sbin/logwatch-root args ignore

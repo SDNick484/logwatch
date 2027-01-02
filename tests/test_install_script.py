@@ -104,3 +104,39 @@ def test_no_build_output_is_tracked():
     tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "build"], capture_output=True, text=True, check=True)
     assert tracked.stdout == ""
     assert "build/" in (ROOT / ".gitignore").read_text().split()
+
+
+# -- the root helper for approvals ---------------------------------------------------------
+
+RULES = ["permit nopass logwatch as root cmd /usr/local/sbin/logwatch-root args watch",
+         "permit nopass logwatch as root cmd /usr/local/sbin/logwatch-root args ignore"]
+
+
+def test_doas_rules_allow_the_two_verbs_and_nothing_else():
+    text = (ROOT / "deploy" / "logwatch.doas").read_text()
+    assert [l for l in text.splitlines() if l and not l.startswith("#")] == RULES
+    assert text.endswith("\n")  # doas rejects a file whose last line has no newline
+
+
+def test_dry_run_shows_the_helper_and_its_rules():
+    r = run("--dry-run", "--approvals", "--src", str(ROOT))
+    assert r.returncode == 0, r.stderr
+    for rule in RULES:
+        assert rule in r.stdout
+    steps = [l for l in r.stdout.splitlines() if "logwatch-root" in l or "doas" in l]
+    installs = [l for l in steps if l.startswith("+ install ")]
+    assert installs and all("-o root -g root" in l for l in installs)
+    assert "-m 0700 -o root -g root /var/lib/logwatch-root" in r.stdout
+    assert installs[-1].startswith("+ install -m 0400") and installs[-1].endswith("/etc/doas.d/logwatch.conf")  # last
+    helper = Path("/usr/local/sbin/logwatch-root")
+    assert not helper.exists() or helper.stat().st_uid == 0
+
+
+def test_without_the_flag_nothing_runs_as_root():
+    out = run("--dry-run", "--src", str(ROOT)).stdout
+    assert "+ install -m 0400" not in out and "+ doas" not in out and "/etc/doas.d" not in out
+
+
+def test_helper_is_not_part_of_a_release():
+    build = (ROOT / "deploy" / "release" / "build.sh").read_text()
+    assert "logwatch-root" not in build and "doas" not in build

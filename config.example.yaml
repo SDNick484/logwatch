@@ -15,6 +15,13 @@ rules_path: /etc/logwatch/rules.yaml
 # The logwatch user must be able to read it; see deploy/install.md.
 # deploy_status_dir: /var/lib/example-deploy-status
 
+# Optional (absent means off): Watch and Ignore buttons on the "Not watched yet" notification. A tap makes a
+# separate root helper change this file, so it needs `install.sh --approvals` and the Home Assistant sensor
+# first; see deploy/install.md.
+# approvals:
+#   entity: sensor.logwatch_taps    # the Home Assistant sensor that holds the recent taps
+#   answer_days: 7                  # how long a notification can be answered (1 to 30)
+
 llm:
   enabled: true
   base_url: https://api.anthropic.com
