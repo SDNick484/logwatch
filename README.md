@@ -25,7 +25,7 @@ python3 -m venv .venv
 - `fixtures/` synthetic incidents replayed by the test suite
 - `deploy/` OpenRC init script, installer, and install notes; `app.toml` and `release/` for ha-deploy
 
-Install on Alpine/OpenRC: `sh deploy/install.sh --dry-run`, then `sh deploy/install.sh` (details in `deploy/install.md`). New apps show up in the daily digest; add them with `sh deploy/update-sources.sh`. What is unverified about the service probe: `deploy/probe-notes.md`.
+Install on Alpine/OpenRC: `sh deploy/install.sh --dry-run`, then `sh deploy/install.sh` (details in `deploy/install.md`). New apps show up in the daily digest (or minutes after ha-deploy adopts them, with `deploy_status_dir`); add them with `sh deploy/update-sources.sh`. What is unverified about the service probe: `deploy/probe-notes.md`.
 
 ## Continuous deployment
 

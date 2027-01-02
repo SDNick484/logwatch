@@ -139,6 +139,7 @@ class Config:
     restart_window_s: int = 600
     not_watched: tuple[str, ...] = ()  # services and log paths update-sources.sh should stop offering
     investigator: InvestigatorConfig | None = None  # None: the block is absent, so disabled
+    deploy_status_dir: str | None = None  # a deploy tool's status directory (registry.json); None is off
 
 
 def _need(d: dict, key: str, where: str) -> Any:
@@ -289,7 +290,7 @@ def _reports(raw: Any) -> ReportsConfig:
 TOP_LEVEL_KEYS = frozenset({
     "sources", "llm", "notify", "cloudflare", "investigator", "state_dir", "report_dir", "rules_path",
     "tier1_interval_s", "collect_interval_s", "restart_threshold", "restart_window_s", "docker_api_url",
-    "digest_time", "not_watched",
+    "digest_time", "not_watched", "deploy_status_dir",
 })
 NOTIFY_KEYS = frozenset({"base_url", "token_env", "service", "reports"})
 
@@ -368,6 +369,12 @@ def load_config(path: Path) -> Config:
         if not isinstance(data["digest_time"], str) or not _TIME_RE.match(data["digest_time"]):
             raise ConfigError("digest_time must be a quoted HH:MM string")
         opts["digest_time"] = data["digest_time"]
+
+    if data.get("deploy_status_dir") is not None:
+        status_dir = data["deploy_status_dir"]
+        if not isinstance(status_dir, str) or not status_dir.startswith("/"):
+            raise ConfigError(f"deploy_status_dir {status_dir!r} must be an absolute path")
+        opts["deploy_status_dir"] = status_dir
 
     raw_ignored = data.get("not_watched") or []
     if not isinstance(raw_ignored, list):

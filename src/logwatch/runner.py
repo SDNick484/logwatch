@@ -19,6 +19,7 @@ import httpx
 from .cloudflare import fetch_access_events
 from .cluster import Cluster, cluster
 from .config import Config, ConfigError
+from .deploystatus import RegistryProblem, read_registry
 from .events import Event
 from .health import start_health
 from .intake import cluster_trigger, finding_trigger, trigger
@@ -38,6 +39,8 @@ from .supervisor import Supervisor
 CfFetch = Callable[[datetime], list[Event]]
 Scan = Callable[[], Unwatched]
 CF_ALERT = "src:cloudflare-access:unreadable"
+DEPLOY_SEEN = "deploy:projects"
+DEPLOY_PROBLEM = "deploy:problem"
 
 
 def collect_cycle(config: Config, state: State, rules: RuleSet, now: datetime, cf_fetch: CfFetch | None = None) -> list[Event]:
@@ -95,15 +98,52 @@ def _scan_unwatched(scan: Scan | None) -> Unwatched | None:
         return None
 
 
-def _nudge_unwatched(state: State, unwatched: Unwatched) -> None:
-    """One notification per newly unwatched service or log, not one per day."""
+def _nudge_unwatched(state: State, unwatched: Unwatched, forget: bool = True) -> None:
+    """The first-seen notice: one per newly unwatched service or log, not one per day.
+
+    `forget` drops the items this scan no longer finds, so they are announced again if they return.
+    A scan run in the middle of a deploy passes False: a service may be down just then.
+    """
     keys = unwatched.keys()
     told = set(json.loads(state.get_kv("unwatched:notified") or "[]"))
     fresh = [label for key, label in zip(keys, unwatched.labels()) if key not in told]
     if fresh:
         shown = ", ".join(fresh[:5]) + (f" and {len(fresh) - 5} more" if len(fresh) > 5 else "")
         enqueue(state, "Not watched yet", f"{shown}. To add them, run as root: {UPDATE_HINT}", "low")
-    state.set_kv("unwatched:notified", json.dumps(sorted(keys)))  # forget what was added or ignored
+    keep = set(keys) if forget else told | set(keys)  # forget what was added or ignored
+    state.set_kv("unwatched:notified", json.dumps(sorted(keep)))
+
+
+def adopt_cycle(config: Config, state: State, scan: Scan | None) -> None:
+    """Look for unwatched services as soon as the deploy tool adds or adopts an app.
+
+    Off without `deploy_status_dir`. The first good read only records what is there.
+    """
+    stored = state.get_kv(DEPLOY_SEEN)
+    if config.deploy_status_dir is None:
+        if stored:  # so that setting the key again starts with a fresh first read
+            state.set_kv(DEPLOY_SEEN, "")
+            state.set_kv(DEPLOY_PROBLEM, "")
+        return
+    try:
+        projects = read_registry(config.deploy_status_dir)
+    except RegistryProblem as e:
+        if state.get_kv(DEPLOY_PROBLEM) != str(e):  # say it once, not every cycle
+            print(f"logwatch: {e}; treating it as no change", file=sys.stderr)
+            state.set_kv(DEPLOY_PROBLEM, str(e))
+        return
+    if state.get_kv(DEPLOY_PROBLEM):
+        state.set_kv(DEPLOY_PROBLEM, "")
+    if stored:
+        seen = json.loads(stored)
+        if any(pid not in seen or (adopted is True and seen[pid] is not True) for pid, adopted in projects.items()):
+            unwatched = _scan_unwatched(scan)
+            if unwatched is None:
+                return  # not recorded, so the next cycle tries again
+            _nudge_unwatched(state, unwatched, forget=False)
+    current = json.dumps(projects, sort_keys=True)
+    if current != stored:
+        state.set_kv(DEPLOY_SEEN, current)
 
 
 def _guard(what: str, fn: Callable[[], object]) -> object:
@@ -288,6 +328,7 @@ class Service:
         if mono - self._last_tier1 >= config.tier1_interval_s:
             self._last_tier1 = mono
             _safe("tier1", lambda: tier1_cycle(config, state, rt.probe, now))
+            _safe("deploy status", lambda: adopt_cycle(config, state, rt.scan))
         if mono - self._last_collect >= config.collect_interval_s:
             self._last_collect = mono
             _safe("collect", lambda: collect_cycle(config, state, rt.rules, now, rt.cf_fetch))

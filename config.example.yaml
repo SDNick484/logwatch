@@ -10,6 +10,11 @@ rules_path: /etc/logwatch/rules.yaml
 # restart_threshold: 3
 # restart_window_s: 600
 
+# Optional (absent means off): a deploy tool's status directory on this host. When the registry.json in it
+# shows a new or newly adopted project, look for unwatched services and logs then, not at the next digest.
+# The logwatch user must be able to read it; see deploy/install.md.
+# deploy_status_dir: /var/lib/example-deploy-status
+
 llm:
   enabled: true
   base_url: https://api.anthropic.com
