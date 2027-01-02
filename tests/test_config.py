@@ -337,3 +337,18 @@ def test_unknown_keys_are_listed_at_both_levels(tmp_path):
 def test_misplaced_keys_still_load(tmp_path):
     p = _write(tmp_path, lambda d: d.update(reports={"url": "/x", "webhook_env": "HOOK"}))
     assert load_config(p).notify.reports is None  # a warning, not an error: existing configs keep working
+
+
+def test_deploy_status_dir(tmp_path):
+    base = (Path(__file__).resolve().parent.parent / "config.example.yaml").read_text()
+    path = tmp_path / "c.yaml"
+    path.write_text(base)
+    assert load_config(path).deploy_status_dir is None
+    assert misplaced_keys(path) == []
+    path.write_text(base + "\ndeploy_status_dir: /var/lib/example-deploy-status\n")
+    assert load_config(path).deploy_status_dir == "/var/lib/example-deploy-status"
+    assert misplaced_keys(path) == []
+    for bad in ("relative/dir", "5", "''", "[/a]"):
+        path.write_text(base + f"\ndeploy_status_dir: {bad}\n")
+        with pytest.raises(ConfigError, match="deploy_status_dir"):
+            load_config(path)

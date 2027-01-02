@@ -179,6 +179,32 @@ It edits the config as text, so your comments and layout stay. If the layout is 
 cannot edit safely (flow style such as `sources: [...]`), it writes nothing and prints the
 entries to paste by hand.
 
+## Hear about a new app when it is deployed
+
+If [ha-deploy](https://github.com/SDNick484/ha-deploy) runs on this host, logwatch can look for
+unwatched services and logs when an app is added or adopted, and not only at the next digest. Add
+this to `/etc/logwatch/config.yaml` (as root, `vim /etc/logwatch/config.yaml`; the path is
+ha-deploy's default status directory), then `rc-service logwatch restart`:
+
+```yaml
+deploy_status_dir: /var/lib/ha-deploy-status
+```
+
+The logwatch user must be able to enter that directory and read `registry.json`. Check it as root:
+
+```sh
+su -s /bin/sh logwatch -c 'cat /var/lib/ha-deploy-status/registry.json'
+```
+
+Every `tier1_interval_s` logwatch reads that file and remembers only the project ids and whether
+each is adopted. A new id, or one that becomes adopted, runs the scan once and sends the usual
+first-seen notice for anything new; the digest still lists it. The first read after you set the key
+only records what is there. ha-deploy rewrites the file when its listener starts or reloads and on
+each poll run (every 5 minutes by default), so the notice follows an adoption by a few minutes.
+
+A file that is missing, unreadable, larger than 256 KiB, or not in the expected shape counts as
+no change, with one line in `/var/log/logwatch/error.log`. logwatch writes nothing there.
+
 ## Read reports in Home Assistant (optional)
 
 The digest notification ends with a file path on this host, which is no use on a phone. With this
