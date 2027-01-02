@@ -878,6 +878,21 @@ def test_reset_also_covers_what_only_slows_it_down():
     assert r.returncode == 0, r.stderr
 
 
+def test_reset_asks_for_every_value_it_sets():
+    """Whatever this system allows. In a process of its own: it changes timers and signals."""
+    code = ("import os, resource\nfrom logwatch import limits\n"
+            "nice, asked = [], {}\n"
+            "os.setpriority = lambda *a: nice.append(a)\n"
+            "resource.getrlimit = lambda which: (1, 1)\n"
+            "resource.setrlimit = lambda which, pair: asked.__setitem__(which, pair)\n"
+            "assert limits.reset() is None\n"
+            "assert nice == [(os.PRIO_PROCESS, 0, 0)], nice\n"
+            "for name, pair in {'MEMLOCK': (8 << 20, 8 << 20), 'MSGQUEUE': (819200, 819200), 'RTPRIO': (0, 1), 'NICE': (0, 1)}.items():\n"
+            "    assert asked[getattr(resource, 'RLIMIT_' + name)] == pair, name\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+
+
 def test_a_limit_that_cannot_be_lifted_is_refused(monkeypatch, capsys):
     code = ("import resource\nresource.setrlimit(resource.RLIMIT_CPU, (100, 200))\nfrom logwatch import limits\n"
             "left = limits.reset()\nhard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"

@@ -247,7 +247,8 @@ What the helper does, as root, and what it refuses:
   is decided by the rules above.
 - The config and its backup keep their owner, mode, and access ACL.
 - It sets its own timers, signal handling, resource limits, CPU affinity, and nice value (0), and the logwatch that
-  it restarts starts with those. The I/O priority and the scheduling policy stay as they were. In an unprivileged
+  it restarts starts with those. A hard limit that is higher than it needs stays, and a raised `oom_score_adj` goes
+  back to 0. The I/O priority and the scheduling policy stay as they were. In an unprivileged
   container root can neither raise a hard limit nor lower a nice value, so one that is off in that direction stays.
   If a hard limit that it needs is too low (from `rc_ulimit`, say), the answer names it and nothing is changed.
 - It never grants file access. If logwatch cannot read a new log, the answer says so; run
