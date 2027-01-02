@@ -34,23 +34,27 @@ import secrets
 import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
+from . import limits
 from .config import Config, ConfigError, parse_config
-from .unwatched import NewLog, NewService, find_unwatched
-from .update import EditError, Plan, apply_plan
+from .unwatched import NewLog, NewService, find_unwatched, open_dir
+from .update import EditError, Plan, apply_plan, read_acl, write_acl
 
 VERBS = ("watch", "ignore")
 USER = "logwatch"
 MAX_PER_DAY = 5  # changes in any 24 hours, counted in LEDGER_DIR
 CONFIG = "/etc/logwatch/config.yaml"
 LEDGER_DIR = "/var/lib/logwatch-root"  # root only: the logwatch user cannot reset the count
+VAR_RUN = ("/var/run", "/run")  # the one link a pid file's path may go through, and where it has to lead
 PENDING = "approval.json"  # in state_dir, written by approvals.py
 PYTHONS = ("/opt/logwatch/current/venv/bin/python", "/opt/logwatch/venv/bin/python")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
@@ -63,11 +67,12 @@ LEDGER_KEEP_S = 2 * MAX_LIFE_S  # longer than any token lives, so a used one is 
 TOKEN_WAIT_S = 5.0
 LOCK_WAIT_S = 10.0
 CHECK_S = 30.0
+REAP_WAIT_S = 5.0
 RESTART_DELAY_S = 3.0  # lets the caller, which the restart stops, record the answer first
 
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
-_IGNORED = (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM, signal.SIGTSTP)
+_IGNORED = (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
 
 
 class Refused(Exception):
@@ -78,26 +83,18 @@ class Refused(Exception):
 
 
 def _open_dir(path: str) -> int:
-    """A directory, opened one component at a time from / so that no part of the path may be a symlink."""
+    """A directory, opened so that no part of the path may be a symlink."""
     if not path.startswith("/") or os.path.normpath(path) != path or path.startswith("//"):
         raise Refused(f"{path} is not a plain absolute path")
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
-    for part in path.split("/"):
-        if not part:
-            continue
-        try:
-            deeper = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        except OSError as e:
-            link = e.errno in (errno.ELOOP, errno.ENOTDIR)
-            raise Refused(f"{path}: {'part of the path is a symbolic link' if link else e.strerror}") from e
-        finally:
-            os.close(fd)
-        fd = deeper
-    return fd
+    try:
+        return open_dir(path)
+    except OSError as e:
+        link = e.errno == errno.ELOOP
+        raise Refused(f"{path}: {'part of the path is a symbolic link' if link else e.strerror}") from e
 
 
-def _read_at(dir_fd: int, name: str, what: str, limit: int) -> tuple[bytes, os.stat_result]:
-    """The bytes of a regular file that is not a symlink, and the stat of that same open file."""
+def _read_at(dir_fd: int, name: str, what: str, limit: int) -> tuple[bytes, os.stat_result, bytes | None]:
+    """The bytes of a regular file that is not a symlink, and the stat and the ACL of that same open file."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)  # a FIFO must not hang us
     except OSError as e:
@@ -109,19 +106,21 @@ def _read_at(dir_fd: int, name: str, what: str, limit: int) -> tuple[bytes, os.s
         data = b""
         while len(data) <= limit and (chunk := os.read(fd, limit + 1 - len(data))):
             data += chunk
+        acl = read_acl(fd)
     finally:
         os.close(fd)
     if len(data) > limit:
         raise Refused(f"{what} is too large")
-    return data, st
+    return data, st, acl
 
 
-def _write_at(dir_fd: int, name: str, data: bytes, like: os.stat_result | None = None) -> None:
-    """Create `name`, which must not exist, with the owner and mode of `like`, and get it on the disk."""
+def _write_at(dir_fd: int, name: str, data: bytes, like: os.stat_result | None = None, acl: bytes | None = None) -> None:
+    """Create `name`, which must not exist, with the owner and mode of `like` and this ACL, and get it on the disk."""
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
         if like is not None:
             os.fchown(fd, like.st_uid, like.st_gid)
+            write_acl(fd, acl)
             os.fchmod(fd, stat.S_IMODE(like.st_mode))
         view = memoryview(data)
         while view:
@@ -136,9 +135,28 @@ def _write_at(dir_fd: int, name: str, data: bytes, like: os.stat_result | None =
 
 def _rename(dir_fd: int, old: str, new: str) -> None:
     os.rename(old, new, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def _sync(dir_fd: int) -> None:
+    """Get a rename on the disk."""
     fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)  # fsync needs more than O_PATH
     try:
         os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sweep(dir_fd: int, prefix: str) -> None:
+    """Remove the temporary files of an earlier run that was cut short. Only with the lock held, and only in a
+    directory that nobody but root can write."""
+    ours = re.compile(re.escape(prefix) + r"[0-9a-f]{16}")
+    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)  # so does listing it
+    try:
+        for name in os.listdir(fd):
+            if ours.fullmatch(name) and stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                os.unlink(name, dir_fd=fd)
+    except OSError:
+        pass  # they are in nobody's way
     finally:
         os.close(fd)
 
@@ -152,18 +170,42 @@ def _only_ours(st: os.stat_result, owner: int, what: str) -> None:
 
 
 def check_config(config: str) -> str | None:
-    """`logwatch check-config`, as the logwatch user and with the deployed code. None when it passes."""
+    """`logwatch check-config`, as the logwatch user and with the deployed code. None when it passes.
+
+    It guards against mistakes: a config that the running logwatch would not load. What may be changed at all is
+    decided before it, by the checks in this module.
+    """
     python = next((p for p in PYTHONS if os.path.exists(p)), None)
     if python is None:
         return "logwatch is not installed"
     pw = pwd.getpwnam(USER)
-    proc = subprocess.Popen(
-        [python, "-I", "-m", "logwatch", "check-config", config],
-        user=pw.pw_uid, group=pw.pw_gid, extra_groups=os.getgrouplist(USER, pw.pw_gid),
-        env=ENV, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    return _verdict(proc, CHECK_S)
+    end = time.monotonic() + CHECK_S
+    try:
+        with _alarm(CHECK_S):  # Popen waits for the exec, and has no timeout for that
+            proc = subprocess.Popen(
+                [python, "-I", "-m", "logwatch", "check-config", config],
+                user=pw.pw_uid, group=pw.pw_gid, extra_groups=os.getgrouplist(USER, pw.pw_gid),
+                env=ENV, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except TimeoutError:
+        return "it did not finish in time"
+    return _verdict(proc, end - time.monotonic())
+
+
+@contextmanager
+def _alarm(seconds: float) -> Iterator[None]:
+    """Raise TimeoutError if the body takes longer. Main thread only."""
+    def ring(signum, frame):  # noqa: ARG001
+        raise TimeoutError
+
+    before = signal.signal(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
 
 
 def _verdict(proc: subprocess.Popen, timeout: float) -> str | None:
@@ -184,7 +226,10 @@ def _verdict(proc: subprocess.Popen, timeout: float) -> str | None:
     finally:
         if proc.returncode is None:
             os.killpg(proc.pid, signal.SIGKILL)  # its own session, and not reaped yet, so the id is still its
-            proc.wait()
+            try:
+                proc.wait(timeout=REAP_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass  # the answer is the same, and init takes it over when we exit
         proc.stdout.close()
     if code == 0:
         return None
@@ -211,13 +256,19 @@ def restart_service(run_dir: str) -> bool:
                 os.dup2(null, fd)
             time.sleep(RESTART_DELAY_S)
             os.umask(0o022)
-            for sig in (*_IGNORED, signal.SIGPIPE, signal.SIGXFSZ):  # ignored signals survive an exec
-                signal.signal(sig, signal.SIG_DFL)
+            for sig in signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP}:
+                signal.signal(sig, signal.SIG_DFL)  # an ignored one survives an exec, ours and the caller's
             os.execve("/sbin/rc-service", ["rc-service", USER, "restart"], ENV)
         finally:
             os._exit(127)
     os.waitpid(pid, 0)
     return True
+
+
+def _user_ids() -> tuple[int, set[int]]:
+    """The logwatch user's id, and the ids of its groups."""
+    pw = pwd.getpwnam(USER)
+    return pw.pw_uid, {pw.pw_gid, *os.getgrouplist(USER, pw.pw_gid)}
 
 
 @dataclass(frozen=True)
@@ -234,6 +285,8 @@ class Host:
     check: Callable[[str], str | None] = check_config
     restart: Callable[[str], bool] = restart_service
     now: Callable[[], float] = time.time
+    user_ids: Callable[[], tuple[int, set[int]]] = _user_ids
+    pending_owner: Callable[[], int] = lambda: _user_ids()[0]
 
 
 # -- the checks -------------------------------------------------------------------------
@@ -241,26 +294,49 @@ class Host:
 
 def _pending(host: Host, config: Config, token: str) -> tuple[str, str]:
     """(kind, item) that logwatch's state holds for this token. Only a choice: see _find."""
-    dir_fd = _open_dir(config.state_dir.rstrip("/"))
+    unreadable = "the pending item is not readable"  # all it says, whatever is at that path
     try:
-        raw, _ = _read_at(dir_fd, PENDING, "the pending item", MAX_PENDING_BYTES)
-    finally:
-        os.close(dir_fd)
+        dir_fd = _open_dir(config.state_dir.rstrip("/"))
+        try:
+            raw, st, _ = _read_at(dir_fd, PENDING, "the pending item", MAX_PENDING_BYTES)
+        finally:
+            os.close(dir_fd)
+    except (Refused, OSError) as e:
+        raise Refused(unreadable) from e
+    if st.st_nlink != 1 or st.st_uid != host.pending_owner():
+        raise Refused(unreadable)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as e:
-        raise Refused("the pending item is not readable") from e
+        raise Refused(unreadable) from e
     if not isinstance(data, dict) or set(data) != {"token", "kind", "item", "expires"}:
-        raise Refused("the pending item is not readable")
+        raise Refused(unreadable)
     held, kind, item, expires = data["token"], data["kind"], data["item"], data["expires"]
     if not (isinstance(held, str) and _TOKEN.fullmatch(held) and kind in ("service", "log") and isinstance(item, str)
             and type(expires) in (int, float) and math.isfinite(expires)):
-        raise Refused("the pending item is not readable")
+        raise Refused(unreadable)
     if not hmac.compare_digest(held, token):
         raise Refused("the token is unknown")
     if not 0 < expires - host.now() <= MAX_LIFE_S:
         raise Refused("the token has expired")
     return kind, item
+
+
+def _can_write(st: os.stat_result, acl: bytes | None, uid: int, gids: set[int]) -> bool:
+    """Whether this user can write, or make writable, what has this stat and access ACL. In doubt, yes: every
+    entry that names the user or one of its groups counts, not only the one the kernel would go by."""
+    if st.st_uid == uid:
+        return True
+    if acl is None:
+        return bool(st.st_mode & stat.S_IWGRP and st.st_gid in gids or st.st_mode & stat.S_IWOTH)
+    # linux/posix_acl_xattr.h: a version, then (tag, permissions, id) for each entry
+    entries = list(struct.iter_unpack("<HHI", acl[4:]))
+    mask = next((perm for tag, perm, _ in entries if tag == 0x10), 7)
+    for tag, perm, who in entries:
+        named = (tag == 0x02 and who == uid) or (tag == 0x04 and st.st_gid in gids) or (tag == 0x08 and who in gids)
+        if (named and perm & mask & 2) or (tag == 0x20 and perm & 2):
+            return True
+    return False
 
 
 def _check_log(host: Host, path: str, declared: set[str] | None) -> None:
@@ -282,6 +358,8 @@ def _check_log(host: Host, path: str, declared: set[str] | None) -> None:
         st = os.fstat(dir_fd)
         if st.st_mode & stat.S_IWOTH:
             raise Refused("anyone can write to its directory")
+        if _can_write(st, read_acl(f"/proc/self/fd/{dir_fd}"), *host.user_ids()):  # no xattr call takes an O_PATH fd
+            raise Refused("logwatch can write to its directory")
         for system in host.system_dirs:  # the same place under another name, such as a bind mount
             try:
                 if os.path.samestat(st, os.stat(system)):
@@ -304,6 +382,20 @@ def _check_log(host: Host, path: str, declared: set[str] | None) -> None:
         raise Refused("it is not an ordinary file with one name")
 
 
+def _open_pidfile(path: str) -> int:
+    path = re.sub("/+", "/", path)
+    link, target = VAR_RUN
+    if path.startswith(f"{link}/") and os.path.islink(link):
+        if os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link))) == target:
+            path = target + path[len(link):]
+    directory, name = os.path.split(path)
+    dir_fd = _open_dir(directory)
+    try:
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _running(host: Host, name: str) -> bool:
     """Marked started by OpenRC, and every pid it recorded is alive (as OpenRCProbe decides it)."""
     if not os.path.lexists(f"{host.run_dir}/started/{name}"):
@@ -313,7 +405,7 @@ def _running(host: Host, name: str) -> bool:
         pidfiles = [l.split("=", 1)[1] for r in records for l in r.read_text(errors="replace").splitlines()
                     if l.startswith("pidfile=/")]
         for pidfile in pidfiles:  # written by the daemon, perhaps in a directory of its own user
-            fd = os.open(pidfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = _open_pidfile(pidfile)
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     return False
@@ -322,7 +414,7 @@ def _running(host: Host, name: str) -> bool:
                 os.close(fd)
             if pid <= 0 or not os.path.exists(f"{host.proc_dir}/{pid}"):
                 return False
-    except (OSError, ValueError, IndexError):
+    except (Refused, OSError, ValueError, IndexError):
         return False
     return True
 
@@ -376,7 +468,7 @@ def _ledger(host: Host, dir_fd: int, token: str) -> list[dict]:
         os.stat("ledger.json", dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return []
-    raw, st = _read_at(dir_fd, "ledger.json", "the record of earlier approvals", MAX_FILE_BYTES)
+    raw, st, _ = _read_at(dir_fd, "ledger.json", "the record of earlier approvals", MAX_FILE_BYTES)
     _only_ours(st, host.owner, "the record of earlier approvals")
     now = host.now()
     try:
@@ -401,6 +493,7 @@ def _record(host: Host, dir_fd: int, entries: list[dict], token: str, verb: str,
     tmp = f".ledger.{secrets.token_hex(8)}"
     _write_at(dir_fd, tmp, json.dumps(entries, indent=1).encode("ascii"))
     _rename(dir_fd, tmp, "ledger.json")
+    _sync(dir_fd)
 
 
 # -- the change -------------------------------------------------------------------------
@@ -410,7 +503,7 @@ def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
     return (a.st_dev, a.st_ino, a.st_mtime_ns, a.st_size) == (b.st_dev, b.st_ino, b.st_mtime_ns, b.st_size)
 
 
-def _replace(host: Host, dir_fd: int, name: str, old: bytes, st: os.stat_result, new: bytes) -> str:
+def _replace(host: Host, dir_fd: int, name: str, old: bytes, st: os.stat_result, acl: bytes | None, new: bytes) -> str:
     """Back up, swap the new config in, and run check-config. Puts the old one back if that fails."""
     def current() -> os.stat_result:
         return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -418,33 +511,41 @@ def _replace(host: Host, dir_fd: int, name: str, old: bytes, st: os.stat_result,
     stamp = f"{name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     for backup in (stamp, *(f"{stamp}-{n}" for n in range(2, 10))):
         try:
-            _write_at(dir_fd, backup, old, st)
+            _write_at(dir_fd, backup, old, st, acl)
             break
         except FileExistsError:
             continue
     else:
         raise Refused("could not name a backup file")
-    tmp = f".{name}.{secrets.token_hex(8)}"
+    tmp, made = f".{name}.{secrets.token_hex(8)}", False
     try:
-        _write_at(dir_fd, tmp, new, st)
+        _write_at(dir_fd, tmp, new, st, acl)
+        made = True
         ours = os.stat(tmp, dir_fd=dir_fd, follow_symlinks=False)
         if not _same_file(current(), st):
-            os.unlink(tmp, dir_fd=dir_fd)
             raise Refused("the config was edited at the same time")
         _rename(dir_fd, tmp, name)
     except BaseException:
+        if made:
+            os.unlink(tmp, dir_fd=dir_fd)
         if _same_file(current(), st):  # not replaced, so there is nothing to go back to
             os.unlink(backup, dir_fd=dir_fd)
         raise
+    # The new config is in place. From here on, whatever goes wrong puts the old one back.
     try:
+        _sync(dir_fd)
         why = host.check(host.config)
     except Exception as e:  # noqa: BLE001 - a check that cannot run has not passed
-        why = type(e).__name__
+        why = getattr(e, "strerror", None) or type(e).__name__
     if why is not None:
         if not _same_file(current(), ours):
             raise Refused(f"check-config failed ({why}), and the config was edited meanwhile. It was left as it is; "
                           f"the version before the approval is {backup}")
-        _rename(dir_fd, backup, name)  # the very bytes, owner, and mode, and it needs no free space
+        _rename(dir_fd, backup, name)  # the very bytes, owner, mode, and ACL, and it needs no free space
+        try:
+            _sync(dir_fd)
+        except OSError:
+            pass  # it is back; only a power cut could still undo that
         raise Refused(f"check-config failed, so the previous config is back: {why}")
     return backup
 
@@ -458,8 +559,10 @@ def apply(host: Host, verb: str, token: str) -> dict:
         _only_ours(os.fstat(ledger_fd), host.owner, host.ledger_dir)
         lock_fd = _lock(ledger_fd)
         try:
+            _sweep(ledger_fd, ".ledger.")
             return _locked(host, verb, token, ledger_fd)
         finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)  # closing is not enough while a child still has it open
             os.close(lock_fd)
     finally:
         os.close(ledger_fd)
@@ -470,7 +573,8 @@ def _locked(host: Host, verb: str, token: str, ledger_fd: int) -> dict:
     dir_fd = _open_dir(directory)
     try:
         _only_ours(os.fstat(dir_fd), host.owner, directory)
-        old, st = _read_at(dir_fd, name, host.config, MAX_FILE_BYTES)
+        _sweep(dir_fd, f".{name}.")
+        old, st, acl = _read_at(dir_fd, name, host.config, MAX_FILE_BYTES)
         _only_ours(st, host.owner, host.config)
         try:
             text = old.decode("utf-8")
@@ -492,7 +596,7 @@ def _locked(host: Host, verb: str, token: str, ledger_fd: int) -> dict:
         except (EditError, ConfigError) as e:
             raise Refused(f"the config cannot be edited safely, it needs a terminal: {e}") from e
         _record(host, ledger_fd, entries, token, verb, f"{kind}:{item}")  # before the change: a try counts
-        _replace(host, dir_fd, name, old, st, new.encode("utf-8"))
+        _replace(host, dir_fd, name, old, st, acl, new.encode("utf-8"))
     finally:
         os.close(dir_fd)
     try:
@@ -507,14 +611,17 @@ def _locked(host: Host, verb: str, token: str, ledger_fd: int) -> dict:
 # -- the command ------------------------------------------------------------------------
 
 
-def _harden() -> None:
-    """Undo what a process inherits from a hostile caller through doas. Arguments and ids are checked in main."""
+def _harden() -> str | None:
+    """Set what a process would otherwise inherit through doas. Arguments and ids are checked in main.
+
+    Returns the name of a resource limit that is too low to work with and cannot be raised.
+    """
     for fd in (0, 1, 2):  # a closed one would be given to the next file we open, the config perhaps
         try:
             os.fstat(fd)
         except OSError:
             os.open("/dev/null", os.O_RDWR)
-    signal.alarm(0)
+    left = limits.reset()  # the launcher did this already; here for a caller that is not the launcher
     for sig in _IGNORED:  # a terminal the caller holds could send these halfway through
         signal.signal(sig, signal.SIG_IGN)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # if ignored, a failed check-config would read as passed
@@ -523,6 +630,7 @@ def _harden() -> None:
     os.chdir("/")
     os.environ.clear()
     os.environ.update(ENV)
+    return left
 
 
 def _read_token(fd: int = 0) -> str:
@@ -541,7 +649,7 @@ def _read_token(fd: int = 0) -> str:
 
 
 def main(argv: list[str]) -> int:
-    _harden()
+    left = _harden()
     if len(argv) != 1 or argv[0] not in VERBS:
         print("usage: logwatch-root watch|ignore  (the token on standard input)", file=sys.stderr)
         return 2
@@ -549,6 +657,8 @@ def main(argv: list[str]) -> int:
         print("logwatch-root: runs as root only, through doas", file=sys.stderr)
         return 2
     try:
+        if left is not None:
+            raise Refused(f"the {left} limit it was started with cannot be lifted")
         answer = apply(Host(), argv[0], _read_token())
     except Refused as e:
         answer = {"result": "refused", "reason": str(e)}

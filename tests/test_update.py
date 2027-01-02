@@ -1,5 +1,6 @@
 import os
 import stat
+import struct
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ import yaml
 from logwatch.cli import main
 from logwatch.config import LogFile, load_config
 from logwatch.unwatched import NewLog, NewService
-from logwatch.update import EditError, Plan, apply_plan, manual_snippet, run_update
+from logwatch.update import EditError, Plan, _write_atomically, apply_plan, manual_snippet, run_update
 from openrc_box import box
 
 HEAD = """\
@@ -234,3 +235,25 @@ def test_cli_dry_run(tmp_path, capsys):
     p, run, initd = setup(tmp_path)
     assert main(["update-config", "--dry-run", "--run-dir", str(run), "--initd-dir", str(initd), str(p)]) == 0
     assert "New service: woodshed" in capsys.readouterr().out
+
+
+def test_the_acl_of_the_config_stays_on_it_and_on_its_backup(tmp_path):
+    entries = ((1, 6, 2**32 - 1), (2, 4, 4242), (4, 0, 2**32 - 1), (16, 4, 2**32 - 1), (32, 0, 2**32 - 1))
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)  # u:4242:r
+    path = tmp_path / "config.yaml"
+    path.write_text("old")
+    os.setxattr(path, "system.posix_acl_access", acl)
+    backup = _write_atomically(path, "new")
+    assert (path.read_text(), backup.read_text()) == ("new", "old")
+    for p in (path, backup):
+        assert os.getxattr(p, "system.posix_acl_access") == acl and stat.S_IMODE(p.stat().st_mode) == 0o640
+
+
+def test_a_config_without_an_acl_gets_none_from_its_directory(tmp_path):
+    entries = ((1, 7, 2**32 - 1), (2, 4, 4242), (4, 5, 2**32 - 1), (16, 7, 2**32 - 1), (32, 5, 2**32 - 1))
+    path = tmp_path / "config.yaml"
+    path.write_text("old")
+    path.chmod(0o640)
+    os.setxattr(tmp_path, "system.posix_acl_default", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries))
+    for p in (_write_atomically(path, "new"), path):
+        assert "system.posix_acl_access" not in os.listxattr(p) and stat.S_IMODE(p.stat().st_mode) == 0o640

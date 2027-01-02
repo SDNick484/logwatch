@@ -24,6 +24,12 @@ It lists any declared log file the `logwatch` user cannot read. To have it add a
 read-only ACL for each of those files, re-run with `--grant-log-access`. A file that is
 replaced on rotation loses its ACL; logwatch then reports it as a low "Cannot read log" alert.
 
+The ACL goes only to an ordinary file with one name that really is at the declared path. If any part
+of the path is a symbolic link (say `/var/log/app` leads to `/data/log/app`), or the file has a second
+hard link, the script says so and grants nothing. Declare the real path instead: find it with
+`readlink -f /var/log/app/app.log`, check that it is the file you mean, and put it in the config
+(`vim /etc/logwatch/config.yaml`). A linked path that logwatch can already read goes on working.
+
 The draft config skips system services (sshd, crond, docker, and so on); run
 `logwatch suggest-config --all` to see them. Services whose log path could not be found
 are marked with a comment for you to fill in.
@@ -77,10 +83,11 @@ Lines that are not access lines are still read; they just have no parsed fields.
 `logwatch` needs read access to each declared log file and execute on its directory.
 Pick one per app:
 
-- The app's log directory is group-readable: `addgroup logwatch <app-group>`
+- The app's log directory is group-readable: `addgroup logwatch <app-group>`. If the group can also write
+  to the directory, logwatch then can too: use an ACL instead, or take that away (`chmod g-w /var/log/<app>`).
 - Otherwise, with ACLs (`apk add acl`):
-  `setfacl -R -m u:logwatch:rX /var/log/<app> && setfacl -d -m u:logwatch:rX /var/log/<app>`
-  (the second command covers files created later, including after rotation)
+  `setfacl -R -P -m u:logwatch:rX /var/log/<app> && setfacl -P -d -m u:logwatch:rX /var/log/<app>`
+  (`-P` follows no symbolic link; the second command covers files created later, including after rotation)
 
 Do not make logs world-readable and do not add `logwatch` to `wheel` or `docker`.
 
@@ -159,7 +166,9 @@ low notification; it is not repeated while the item stays unwatched.
 
 logwatch finds them without any extra rights: it reads the same OpenRC records as
 `suggest-config`, and lists `*.log` files in the directories of logs you already declared
-(app directories only, never `/var/log` itself).
+(app directories only, never `/var/log` itself). For an app that is already declared, a log behind a
+symbolic link is not listed, whether the file or a directory above it is the link. A log that you declared
+through a link is still read and watched. To hear about the others beside it, declare its real path.
 
 To add them (root):
 
@@ -175,7 +184,9 @@ the full diff and asks before writing. The old config is kept as
 logwatch cannot read, runs `check-config` as the logwatch user, and asks before
 restarting the service.
 
-It also offers the ACL for any log that is already in the config and that logwatch cannot read.
+It also offers the ACL for any log that is already in the config and that logwatch cannot read. For a path
+with a symbolic link in it there is no offer, only a note that says which part is the link: declare
+the real path, as under "Quick install".
 
 It edits the config as text, so your comments and layout stay. If the layout is one it
 cannot edit safely (flow style such as `sources: [...]`), it writes nothing and prints the
@@ -223,13 +234,23 @@ What the helper does, as root, and what it refuses:
 - It makes its own scan of OpenRC's records and of the directories of logs you already declared, and acts only
   on an item that scan finds unwatched right now. A service needs an init script and must be running. A log must be a
   real `*.log` file beside a log already in the config. Symbolic links anywhere in the path,
-  `/var/log` itself and other system directories, and directories that anyone can write to are refused.
+  `/var/log` itself and other system directories, and directories that anyone can write to, or that the logwatch user
+  can (as owner, through a group, or through an ACL), are refused. A service's pid file is not looked for through
+  symbolic links either, apart from `/var/run`.
 - **Watch** adds the entry, **Ignore** adds it to `not_watched:`, with the same editor as `update-sources.sh`, so
   comments and layout stay. A layout that cannot be edited safely is left alone and needs a terminal.
 - For a service, Watch also adds the logs that OpenRC's records name for it, if each passes the same
   checks (apart from being beside a declared log). Any others are counted in the answer and left for `update-sources.sh`.
 - It keeps `config.yaml.bak-<date>-<time>`, runs `check-config` as the logwatch user, and restarts logwatch.
-  If the check fails, the backup goes back, nothing is restarted, and the answer says why.
+  If the check fails, or does not finish in 30 seconds, the old config goes back, nothing is restarted, and the
+  answer says why. The check runs as the logwatch user and is there to catch mistakes. What may be changed at all
+  is decided by the rules above.
+- The config and its backup keep their owner, mode, and access ACL.
+- It sets its own timers, signal handling, resource limits, CPU affinity, and nice value (0), and the logwatch that
+  it restarts starts with those. A hard limit that is higher than it needs stays, and a raised `oom_score_adj` goes
+  back to 0. The I/O priority and the scheduling policy stay as they were. In an unprivileged
+  container root can neither raise a hard limit nor lower a nice value, so one that is off in that direction stays.
+  If a hard limit that it needs is too low (from `rc_ulimit`, say), the answer names it and nothing is changed.
 - It never grants file access. If logwatch cannot read a new log, the answer says so; run
   `update-sources.sh` at a terminal, which offers the ACL.
 - **At most 5 changes in any 24 hours**, a failed check included. Past that the answer is to use the terminal. The
@@ -240,7 +261,8 @@ A notification can be answered for `answer_days` (7 by default), once. One scan 
 further items share one plain notification, as before. Items that were announced before you turned this on get no buttons.
 
 What a taken-over logwatch could do with it: watch or ignore something the helper's scan really offers, 5
-times a day, and restart itself. It cannot name a path, a file, or a command of its own.
+times a day, and restart itself. It cannot name a path, a file, or a command of its own. The restart runs
+`/etc/init.d/logwatch`, which is as trustworthy as whoever installs it: you, or ha-deploy.
 
 ### 1. Home Assistant: the sensor
 

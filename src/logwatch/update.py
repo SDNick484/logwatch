@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import errno
 import json
 import os
 import re
@@ -238,15 +239,43 @@ def _describe(u: Unwatched, say: Say) -> None:
         say(f"\nNew log for source {log.source}: {log.path} (format: {log.format})")
 
 
+_ACL = "system.posix_acl_access"
+_NO_ACL = (errno.ENODATA, errno.ENOTSUP)  # the file has none, or the filesystem has no ACLs
+
+
+def read_acl(file: int | str | Path) -> bytes | None:
+    """The access ACL of a file or an open file, as the kernel stores it. None when the mode says it all."""
+    try:
+        return os.getxattr(file, _ACL)
+    except OSError as e:
+        if e.errno in _NO_ACL:
+            return None
+        raise
+
+
+def write_acl(file: int | str | Path, acl: bytes | None) -> None:
+    """Set what read_acl returned. None takes away an ACL that a new file got from its directory."""
+    if acl is not None:
+        os.setxattr(file, _ACL, acl)
+        return
+    try:
+        os.removexattr(file, _ACL)
+    except OSError as e:
+        if e.errno not in _NO_ACL:
+            raise
+
+
 def _write_atomically(path: Path, text: str) -> Path:
-    """Back up, then replace the config keeping its owner and mode. Returns the backup path."""
-    st = path.stat()
+    """Back up, then replace the config keeping its owner, mode, and ACL. Returns the backup path."""
+    st, acl = path.stat(), read_acl(path)
     backup = path.with_name(f"{path.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
     shutil.copy2(path, backup)
+    write_acl(backup, acl)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
+        write_acl(tmp, acl)
         os.chmod(tmp, st.st_mode & 0o7777)
         try:
             os.chown(tmp, st.st_uid, st.st_gid)

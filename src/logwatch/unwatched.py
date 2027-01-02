@@ -5,7 +5,9 @@ as `suggest-config` and lists the directories of logs that are already declared.
 """
 from __future__ import annotations
 
+import errno
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,15 +53,64 @@ def guess_format(path: str) -> str:
     return "combined" if "access" in os.path.basename(path) else "plain"
 
 
+def open_dir(path: str) -> int:
+    """An absolute path's directory, for use as a dir_fd. Opened one component at a time from /, so that no part
+    of the path may be a symbolic link: that is an OSError with ELOOP."""
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    for part in path.split("/"):
+        if not part:
+            continue
+        try:
+            deeper = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except NotADirectoryError as e:  # what a link gives with these flags
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP)) from e
+        finally:
+            os.close(fd)
+        fd = deeper
+    return fd
+
+
+def _behind_link(path: str) -> bool:
+    directory, name = os.path.split(os.path.normpath(path))
+    try:
+        fd = open_dir(directory)
+    except OSError as e:
+        return e.errno == errno.ELOOP
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False  # not there yet
+    finally:
+        os.close(fd)
+
+
 def _sibling_logs(directory: str) -> list[str]:
-    """Other *.log files next to a declared log. Only app directories, never /var/log itself."""
+    """Other *.log files next to a declared log. Only app directories, never /var/log itself, and nothing behind a
+    symbolic link: root_helper.py does not add such a log, and log-access.sh grants no access to it."""
     if directory in ("/", "/var/log") or directory.rstrip("/") == OWN_LOG_DIR:
         return []
     try:
-        names = sorted(n for n in os.listdir(directory) if n.endswith(".log"))
+        dir_fd = open_dir(os.path.normpath(directory))
+        try:
+            fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)  # listing it needs more than O_PATH
+        finally:
+            os.close(dir_fd)
     except OSError:
         return []
-    return [os.path.join(directory, n) for n in names if os.path.isfile(os.path.join(directory, n))]
+    try:
+        names = sorted(n for n in os.listdir(fd) if n.endswith(".log"))
+        return [os.path.join(directory, n) for n in names if _is_file(fd, n)]
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+
+
+def _is_file(dir_fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
 
 
 def find_unwatched(config: Config, run_dir: Path = RUN_DIR, initd_dir: Path = INITD_DIR) -> Unwatched:
@@ -87,7 +138,8 @@ def find_unwatched(config: Config, run_dir: Path = RUN_DIR, initd_dir: Path = IN
             services.append(NewService(name, tuple(LogFile(p, f) for p, f in paths)))  # type: ignore[arg-type]
         else:
             for p, f in paths:
-                logs.setdefault(p, NewLog(owner[name], p, f))
+                if not _behind_link(p):
+                    logs.setdefault(p, NewLog(owner[name], p, f))
 
     for s in config.sources:
         for directory in sorted({os.path.dirname(lf.path) for lf in s.logs}):
