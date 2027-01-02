@@ -93,7 +93,7 @@ vim /etc/conf.d/logwatch
 ```
 
 - **Home Assistant:** a long-lived access token. The service only calls
-  `notify.<service>`; set `notify.service` in the config to your phone's notify service.
+  `notify.<service>`, and with `approvals:` set it reads that one sensor; set `notify.service` in the config to your phone's notify service.
 - **Cloudflare:** an API token with only *Access: Audit Logs Read*. Free-plan Access logs
   are kept about 24 hours; logwatch polls hourly.
 - **Model key:** used once a day for the digest. Only redacted cluster templates and up to
@@ -175,6 +175,8 @@ the full diff and asks before writing. The old config is kept as
 logwatch cannot read, runs `check-config` as the logwatch user, and asks before
 restarting the service.
 
+It also offers the ACL for any log that is already in the config and that logwatch cannot read.
+
 It edits the config as text, so your comments and layout stay. If the layout is one it
 cannot edit safely (flow style such as `sources: [...]`), it writes nothing and prints the
 entries to paste by hand.
@@ -204,6 +206,180 @@ each poll run (every 5 minutes by default), so the notice follows an adoption by
 
 A file that is missing, unreadable, larger than 256 KiB, or not in the expected shape counts as
 no change, with one line in `/var/log/logwatch/error.log`. logwatch writes nothing there.
+
+## Answer from the notification (optional)
+
+Off unless you do all of this section. With it on, a new service or log gets a notification of its own with
+two buttons, **Watch** and **Ignore**, and a tap applies that one decision without a terminal.
+
+How it travels: each button carries a verb and a random single-use token, nothing else. Home Assistant
+keeps the last 20 taps in one sensor. Every `tier1_interval_s` (2 minutes by default), while a
+notification is unanswered, logwatch reads that sensor with the token it already has. It opens no port. For a
+token it knows, it runs `doas logwatch-root watch` or `ignore`, and a second notification says what
+happened. The next digest lists the answers under "Answered from a phone".
+
+What the helper does, as root, and what it refuses:
+
+- It makes its own scan of OpenRC's records and of the directories of logs you already declared, and acts only
+  on an item that scan finds unwatched right now. A service needs an init script and must be running. A log must be a
+  real `*.log` file beside a log already in the config. Symbolic links anywhere in the path,
+  `/var/log` itself and other system directories, and directories that anyone can write to are refused.
+- **Watch** adds the entry, **Ignore** adds it to `not_watched:`, with the same editor as `update-sources.sh`, so
+  comments and layout stay. A layout that cannot be edited safely is left alone and needs a terminal.
+- For a service, Watch also adds the logs that OpenRC's records name for it, if each passes the same
+  checks (apart from being beside a declared log). Any others are counted in the answer and left for `update-sources.sh`.
+- It keeps `config.yaml.bak-<date>-<time>`, runs `check-config` as the logwatch user, and restarts logwatch.
+  If the check fails, the backup goes back, nothing is restarted, and the answer says why.
+- It never grants file access. If logwatch cannot read a new log, the answer says so; run
+  `update-sources.sh` at a terminal, which offers the ACL.
+- **At most 5 changes in any 24 hours**, a failed check included. Past that the answer is to use the terminal. The
+  count is in `/var/lib/logwatch-root/ledger.json`, which only root can read or change, with the time, the verb, and
+  the item of every change.
+
+A notification can be answered for `answer_days` (7 by default), once. One scan sends at most 5 notifications with buttons;
+further items share one plain notification, as before. Items that were announced before you turned this on get no buttons.
+
+What a taken-over logwatch could do with it: watch or ignore something the helper's scan really offers, 5
+times a day, and restart itself. It cannot name a path, a file, or a command of its own.
+
+### 1. Home Assistant: the sensor
+
+In `configuration.yaml` (a trigger-based template sensor with attributes has no UI form). Keep a copy of the
+file first, check the configuration, then reload template entities. If you already have a `template:` list, add
+the item to it. Replace the user id with your own (Settings, People, Users, your user, the ID shown there; advanced
+mode may be needed to see it), so that only taps from your own phone count:
+
+```yaml
+template:
+  - triggers:
+      - trigger: event
+        event_type: mobile_app_notification_action
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.event.context.user_id == '0123456789abcdef0123456789abcdef'
+             and (trigger.event.data.action | default('') | string)
+                 is match('LOGWATCH_(WATCH|IGNORE)_[0-9a-f]{32}$') }}
+    sensor:
+      - name: Logwatch taps
+        unique_id: logwatch_taps
+        state: "{{ now().isoformat() }}"
+        attributes:
+          taps: >-
+            {{ ((state_attr('sensor.logwatch_taps', 'taps') or []) + [trigger.event.data.action])[-20:] }}
+```
+
+The entity id must come out as `sensor.logwatch_taps`; the template reads its own earlier value by that name.
+
+### 2. Home Assistant: the automation (optional)
+
+logwatch answers within a few minutes. To be told at once that the tap arrived, add an automation (Settings,
+Automations, Create, Edit in YAML), with your phone's own notify action:
+
+```yaml
+alias: Logwatch tap received
+triggers:
+  - trigger: state
+    entity_id: sensor.logwatch_taps
+    not_from: [unknown, unavailable]
+    not_to: [unknown, unavailable]
+conditions: []
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      title: Logwatch
+      message: Tap received. The result follows in a few minutes.
+mode: queued
+```
+
+`not_from` keeps it quiet when Home Assistant restores the sensor at startup, and for the very first tap.
+
+### 3. The root helper (root)
+
+From a checkout: `/opt/logwatch/src`, or `/srv/apps/logwatch` on a host that ha-deploy deploys to.
+
+```sh
+cd /srv/apps/logwatch
+sh deploy/install.sh --dry-run --approvals     # prints every command and the two doas rules
+sh deploy/install.sh --approvals
+```
+
+It installs `/usr/local/sbin/logwatch-root`, its own copy of the few modules it needs in
+`/usr/local/lib/logwatch-root`, `/var/lib/logwatch-root`, and `/etc/doas.d/logwatch.conf`, all owned by root. They are
+deliberately not part of a release: a deploy changes `/opt/logwatch/current` on every merge, and that must not change
+what root runs on a tap. Re-run the same command to update the helper; a plain `install.sh` says when it
+differs from the checkout, and leaves it alone.
+
+Check what the logwatch user may run. This changes nothing, since no token is given. The first two lines must be
+the helper's answer, `"reason": "the token is unknown"`, and the rest a refusal by doas (`Operation not permitted`):
+
+```sh
+for args in watch ignore "" "watch x" check-config; do
+  printf "%-16s" "'$args'"
+  su -s /bin/sh logwatch -c "doas -n /usr/local/sbin/logwatch-root $args" </dev/null 2>&1
+done
+su -s /bin/sh logwatch -c 'doas -n /bin/true' </dev/null    # refused too
+```
+
+### 4. logwatch (root)
+
+```sh
+vim /etc/logwatch/config.yaml      # add the block below, at the top level
+```
+
+```yaml
+approvals:
+  entity: sensor.logwatch_taps
+  # answer_days: 7
+```
+
+```sh
+run_as_logwatch check-config /etc/logwatch/config.yaml   # the helper function from step 5 above; expect no warnings
+rc-service logwatch restart
+```
+
+Leave `rc_cgroup_cleanup` in `/etc/rc.conf` at its default, `NO`. The helper restarts logwatch from a process that logwatch's own
+service started, and with `YES` OpenRC would kill that process halfway, leaving logwatch stopped.
+
+### 5. Acceptance checklist
+
+Use a throwaway service, so that nothing real is changed. As root:
+
+```sh
+printf '#!/sbin/openrc-run\ncommand=/bin/sleep\ncommand_args=100000\ncommand_background=true\npidfile=/run/lw-test.pid\n' > /etc/init.d/lw-test
+chmod 0755 /etc/init.d/lw-test && rc-service lw-test start
+run_as_logwatch once digest /etc/logwatch/config.yaml    # sends the digest, and the notice for lw-test
+```
+
+1. [ ] The notification "Not watched yet" names `lw-test` and shows Watch and Ignore.
+2. [ ] On the home network, tap **Watch** on the locked phone: it asks to unlock first. Within a few minutes, "Watched" arrives.
+3. [ ] `grep -A1 'name: lw-test' /etc/logwatch/config.yaml` shows the entry, `ls -l /etc/logwatch/` shows
+   the backup and the same owner and mode on `config.yaml`, and `rc-service logwatch status` says started.
+4. [ ] `cat /var/lib/logwatch-root/ledger.json` shows one change, and `su -s /bin/sh logwatch -c 'cat /var/lib/logwatch-root/ledger.json'`
+   is refused.
+5. [ ] Put the config back (`cp -p` the backup over `config.yaml`), `rc-service logwatch restart`, and run `once digest` twice
+   with `rc-service lw-test stop` before the first and `start` before the second, so that it is announced again.
+6. [ ] Away from home, off the Wi-Fi, tap **Ignore**. "Ignored" arrives, and `lw-test` is under `not_watched:`.
+7. [ ] Tap a button on the first, already answered notification if it is still there: nothing happens.
+8. [ ] The next digest lists the answers under "Answered from a phone", and no longer lists `lw-test` as not watched.
+9. [ ] Clean up: `rc-service lw-test stop; rm /etc/init.d/lw-test`, take `lw-test` out of `not_watched:` (`vim /etc/logwatch/config.yaml`),
+   and `rc-service logwatch restart`.
+
+### Turn it off (root)
+
+`rm /etc/doas.d/logwatch.conf` takes away all root access at once, with no restart. Then remove the `approvals:` block and
+restart logwatch, and the buttons are gone too; without the block the helper also refuses by itself. To
+remove everything:
+
+```sh
+rm -f /etc/doas.d/logwatch.conf /usr/local/sbin/logwatch-root
+rm -rf /usr/local/lib/logwatch-root /var/lib/logwatch-root
+```
+
+and delete the sensor and the automation in Home Assistant.
+
+If a tap does nothing, look in `/var/log/logwatch/error.log`. It says once when the sensor cannot be read, and counts
+taps that answer no open notification (used, expired, or unknown).
 
 ## Read reports in Home Assistant (optional)
 
@@ -719,6 +895,7 @@ If any step fails, set the kill switch, then follow "Roll back".
 | Investigation reports | `/var/lib/logwatch/reports/investigations/<date>-inv-<id>.md` |
 | Every investigation: requests, responses, tool calls, results, outcome (never the key) | `/var/lib/logwatch/audit/investigations/inv-<id>.json` |
 | Service output | `/var/log/logwatch/` |
+| Every change made from a phone, root only | `/var/lib/logwatch-root/ledger.json` |
 
 The audit and report directories are not pruned automatically.
 
@@ -752,6 +929,8 @@ install rewrote it. This happens at most once; `build/` is ignored from then on.
 rc-service logwatch stop
 rc-update del logwatch default
 rm /etc/init.d/logwatch /etc/conf.d/logwatch
+rm -f /etc/doas.d/logwatch.conf /usr/local/sbin/logwatch-root       # only there after --approvals
+rm -rf /usr/local/lib/logwatch-root /var/lib/logwatch-root
 rm -r /opt/logwatch /etc/logwatch /var/lib/logwatch /var/log/logwatch
 deluser logwatch
 # and undo step 3: remove logwatch from app groups, or setfacl -R -x u:logwatch /var/log/<app>

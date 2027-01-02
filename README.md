@@ -7,7 +7,9 @@ A small, read-only log watcher for a single Linux host or container.
 - **Investigator (optional, off by default):** a persistent, governed agent. High alerts, high findings, and high clusters become rows in a durable queue; a supervised worker investigates one at a time with read-only tools, within per-run and daily budgets and behind a kill-switch file. It writes a report under `report_dir/investigations`, keeps a full transcript under `state_dir/audit/investigations`, and sends one low notification with the report path. The alert never waits for it, and its memory holds enum values only.
 - **Ask by hand:** `logwatch investigate CONFIG --alert ID | --source NAME | --cluster ID [--question TEXT]` runs one investigation now and prints the result. `logwatch investigations list|show` reads the audit trail, `logwatch replay-investigation FIXTURE` replays a fixture against a scripted model, and `logwatch eval CONFIG --live --max-usd X` measures the real model (costs money, never in CI). The commands that touch state refuse to run as root; see `deploy/install.md`.
 
-It never restarts, blocks, or edits anything, and neither does the investigator: its tools only read files and tables the config declares. Log text is treated as untrusted data, and nothing reaches a model before redaction.
+logwatch only reads. It never restarts, blocks, or edits anything, and neither does the investigator: its tools only read files and tables the config declares. Log text is treated as untrusted data, and nothing reaches a model before redaction.
+
+**The one thing that writes is separate, and off by default.** With `approvals:` in the config and `install.sh --approvals` run by hand, the "Not watched yet" notification carries Watch and Ignore. A tap makes logwatch ask `logwatch-root`, a small root-owned helper, through two fixed doas rules. The helper trusts nothing but its own scan: it adds that one entry to `/etc/logwatch/config.yaml` (or to `not_watched:`), keeps a backup, runs `check-config`, puts the backup back if that fails, and restarts logwatch. It applies at most 5 changes in 24 hours, never grants file access, and never runs a shell. Setup, limits, and the off switch: `deploy/install.md`, "Answer from the notification".
 
 ## Quick start (development)
 
@@ -23,7 +25,7 @@ python3 -m venv .venv
 - `src/logwatch/` the package, one module per responsibility
 - `rules/default.yaml` noise allowlist and known-bad rules
 - `fixtures/` synthetic incidents replayed by the test suite
-- `deploy/` OpenRC init script, installer, and install notes; `app.toml` and `release/` for ha-deploy
+- `deploy/` OpenRC init script, installer, install notes, and the root helper's launcher and doas rules; `app.toml` and `release/` for ha-deploy
 
 Install on Alpine/OpenRC: `sh deploy/install.sh --dry-run`, then `sh deploy/install.sh` (details in `deploy/install.md`). New apps show up in the daily digest (or minutes after ha-deploy adopts them, with `deploy_status_dir`); add them with `sh deploy/update-sources.sh`. What is unverified about the service probe: `deploy/probe-notes.md`.
 
@@ -36,6 +38,8 @@ Install on Alpine/OpenRC: `sh deploy/install.sh --dry-run`, then `sh deploy/inst
 - **One init script for both layouts**: it runs `/opt/logwatch/current/venv/bin/python -m logwatch` when there is one, and the installer's `/opt/logwatch/venv` otherwise.
 - **`GET /healthz` on `127.0.0.1`**, off unless `LOGWATCH_HEALTH_PORT` is set in `/etc/conf.d/logwatch`. It answers the status and the running commit, and nothing else (`deploy/install.md`, step 4).
 - **CI rehearses it**: the `release` job runs `deploy/release/rehearse.sh`, a real adopt, deploy, and rollback with ha-deploy pinned to a commit, over a plain `deploy/install.sh` install.
+
+A deploy never touches the approvals helper (`/usr/local/sbin/logwatch-root` and `/usr/local/lib/logwatch-root`): what root runs on a tap changes only when you run `sh /srv/apps/logwatch/deploy/install.sh --approvals`.
 
 A deploy never writes `/etc/logwatch/` or `/etc/conf.d/logwatch`. New default rules therefore do not reach your rules by themselves: compare with `diff /etc/logwatch/rules.yaml /opt/logwatch/current/rules/default.yaml`.
 

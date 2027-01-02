@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -IB
+# Installed root-owned as /usr/local/sbin/logwatch-root by `install.sh --approvals`. Run through doas by the
+# logwatch user, with the two rules in /etc/doas.d/logwatch.conf. What it does and refuses: root_helper.py.
+# -I: no PYTHON* variables, no user site-packages, and neither the caller's directory nor this one on sys.path.
+import sys
+
+sys.path.insert(0, "/usr/local/lib/logwatch-root")
+from logwatch.root_helper import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

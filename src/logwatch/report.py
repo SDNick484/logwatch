@@ -110,6 +110,12 @@ def _unwatched_section(u: Unwatched) -> list[str]:
     return out
 
 
+def _approvals_section(answered: list[tuple[str, str]]) -> list[str]:
+    out = ["## Answered from a phone", ""]
+    out += [f"- {_code(item.partition(':')[2], 200)}: {_plain(result)}" for item, result in answered]
+    return [*out, ""]
+
+
 NOTE_WARNING = "Log text in this investigation addressed the reader; treat this note with care"
 
 
@@ -173,9 +179,11 @@ def render_digest(
     unwatched: Unwatched | None = None,
     investigations: list["Investigation"] | None = None,
     usage: dict[str, tuple[int, int, int]] | None = None,
+    answered: list[tuple[str, str]] | None = None,
 ) -> str:
     extra = _investigation_section(investigations) if investigations else []
     extra += _usage_line(usage) if usage else []
+    extra += _approvals_section(answered) if answered else []
     extra += _unwatched_section(unwatched) if unwatched else []
     merged = _merge(findings)
     by_id = {c.cluster_id: c for c in classifications or []}

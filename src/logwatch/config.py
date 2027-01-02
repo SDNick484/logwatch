@@ -11,6 +11,7 @@ import yaml
 
 FORMATS = ("combined", "plain", "json")
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ENTITY_RE = re.compile(r"[a-z0-9_]{1,64}\.[a-z0-9_]{1,190}")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -122,6 +123,13 @@ class CloudflareConfig:
     token_env: str
 
 
+@dataclass(frozen=True)
+class ApprovalsConfig:
+    """Watch and Ignore on the first-seen notice. Absent from the config means off."""
+    entity: str            # the Home Assistant sensor that holds the recent taps
+    answer_days: int = 7   # how long a notice can be answered
+
+
 @dataclass(frozen=True, kw_only=True)
 class Config:
     sources: tuple[Source, ...]
@@ -140,6 +148,7 @@ class Config:
     not_watched: tuple[str, ...] = ()  # services and log paths update-sources.sh should stop offering
     investigator: InvestigatorConfig | None = None  # None: the block is absent, so disabled
     deploy_status_dir: str | None = None  # a deploy tool's status directory (registry.json); None is off
+    approvals: ApprovalsConfig | None = None  # None: the block is absent, so no actions and nothing is read
 
 
 def _need(d: dict, key: str, where: str) -> Any:
@@ -287,10 +296,25 @@ def _reports(raw: Any) -> ReportsConfig:
     return ReportsConfig(url=url, webhook_env=env, max_bytes=max_bytes)
 
 
+def _approvals(raw: Any) -> ApprovalsConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("approvals must be a mapping")
+    unknown = sorted(str(k) for k in set(raw) - {"entity", "answer_days"})
+    if unknown:
+        raise ConfigError(f"approvals: unknown key(s) {', '.join(unknown)}")
+    entity = _need(raw, "entity", "approvals")
+    if not isinstance(entity, str) or not _ENTITY_RE.fullmatch(entity):  # it becomes part of a URL
+        raise ConfigError(f"approvals.entity {entity!r} must be an entity id such as sensor.logwatch_taps")
+    days = raw.get("answer_days", 7)
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 30:
+        raise ConfigError(f"approvals.answer_days must be an integer from 1 to 30, got {days!r}")
+    return ApprovalsConfig(entity=entity, answer_days=days)
+
+
 TOP_LEVEL_KEYS = frozenset({
     "sources", "llm", "notify", "cloudflare", "investigator", "state_dir", "report_dir", "rules_path",
     "tier1_interval_s", "collect_interval_s", "restart_threshold", "restart_window_s", "docker_api_url",
-    "digest_time", "not_watched", "deploy_status_dir",
+    "digest_time", "not_watched", "deploy_status_dir", "approvals",
 })
 NOTIFY_KEYS = frozenset({"base_url", "token_env", "service", "reports"})
 
@@ -323,9 +347,16 @@ def misplaced_keys(path: Path) -> list[str]:
 
 def load_config(path: Path) -> Config:
     try:
-        data = yaml.safe_load(Path(path).read_text())
+        text = Path(path).read_text()
     except OSError as e:
         raise ConfigError(f"cannot read config {path}: {e.strerror}") from e
+    return parse_config(text, path)
+
+
+def parse_config(text: str, path: Path | str) -> Config:
+    """The config in `text`. `path` is only for messages: root_helper.py checks the very bytes it opened."""
+    try:
+        data = yaml.safe_load(text)
     except yaml.YAMLError as e:
         raise ConfigError(f"config {path} is not valid YAML: {e}") from e
     if not isinstance(data, dict):
@@ -375,6 +406,9 @@ def load_config(path: Path) -> Config:
         if not isinstance(status_dir, str) or not status_dir.startswith("/"):
             raise ConfigError(f"deploy_status_dir {status_dir!r} must be an absolute path")
         opts["deploy_status_dir"] = status_dir
+
+    if data.get("approvals") is not None:
+        opts["approvals"] = _approvals(data["approvals"])
 
     raw_ignored = data.get("not_watched") or []
     if not isinstance(raw_ignored, list):

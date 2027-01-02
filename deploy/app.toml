@@ -14,6 +14,7 @@ data_dirs = ["/var/lib/logwatch"]
 snapshot_exclude = ["/var/lib/logwatch/audit"]
 build = ["sh", "deploy/release/build.sh"]
 # Changes to these alone don't change what runs, so they don't need a deploy. Exact repo paths.
+# deploy/logwatch-root (the root helper for approvals) is placed by install.sh --approvals, never by a deploy.
 # deploy/update-sources.sh and deploy/log-access.sh are not here: a release ships them.
 ignore_paths = [
     ".github",
@@ -22,7 +23,9 @@ ignore_paths = [
     "config.example.yaml",
     "deploy/install.md",
     "deploy/install.sh",
+    "deploy/logwatch-root",
     "deploy/logwatch.confd.example",
+    "deploy/logwatch.doas",
     "deploy/probe-notes.md",
     "deploy/release/rehearse.sh",
     "docs",

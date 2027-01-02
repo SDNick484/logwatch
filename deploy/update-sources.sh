@@ -1,5 +1,6 @@
 #!/bin/sh
-# Add newly running services and new log files to logwatch's config, then restart it.
+# Add newly running services and new log files to logwatch's config, then restart it. It also offers
+# read access to any log already in the config that logwatch cannot read (one added from a phone, say).
 # Run as root on the logwatch host. It asks before each change, before writing the
 # config, before each ACL, and before the restart. Safe to re-run.
 #
@@ -70,12 +71,21 @@ fi
 
 . "$HERE/log-access.sh"
 added=$(mktemp)
-trap 'rm -f "$added"' EXIT
+logs=
+trap 'rm -f "$added" "$logs"' EXIT
 
 say "Services and logs not watched yet"
 before=$(cksum <"$CONF")
 "$LW" update-config --added-logs "$added" "$CONF"
-if [ "$(cksum <"$CONF")" = "$before" ]; then
+changed=1
+[ "$(cksum <"$CONF")" != "$before" ] || changed=0
+logs=$(mktemp)
+"$LW" list-logs "$CONF" >"$logs"
+while IFS= read -r f; do
+	case "$f" in /var/log/logwatch/*) continue ;; esac
+	if [ -e "$f" ] && ! can r "$f" && ! grep -qxF -e "$f" "$added"; then printf '%s\n' "$f" >>"$added"; fi
+done <"$logs"
+if [ "$changed" -eq 0 ] && [ ! -s "$added" ]; then
 	echo
 	echo "Config unchanged; nothing to restart."
 	exit 0
@@ -94,6 +104,12 @@ while IFS= read -r f; do
 		note "left as is; logwatch reports an unreadable log as a low alert"
 	fi
 done <"$added"
+
+if [ "$changed" -eq 0 ]; then
+	echo
+	echo "Config unchanged; nothing to restart."
+	exit 0
+fi
 
 say "Config check (as the logwatch user)"
 sh -c "set -a; . $CONFD; set +a; exec su logwatch -s /bin/sh -c '$LW check-config $CONF'" ||

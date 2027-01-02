@@ -2,12 +2,14 @@
 # Install or upgrade logwatch on Alpine Linux (OpenRC). Run as root. Safe to re-run.
 #
 # It never starts the service, never writes secrets, and never changes permissions on
-# your application logs unless you pass --grant-log-access.
+# your application logs unless you pass --grant-log-access. It installs nothing that logwatch
+# can run as root unless you pass --approvals.
 # Preview everything first with:  sh deploy/install.sh --dry-run
 set -eu
 
 DRY_RUN=0
 GRANT=0
+APPROVALS=0
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
 PREFIX=/opt/logwatch
@@ -17,6 +19,12 @@ CONFD=/etc/conf.d/logwatch
 INITD=/etc/init.d/logwatch
 LW=$VENV/bin/logwatch
 REPO=SDNick484/logwatch
+# The root helper for approvals: its own copy of the code it needs, outside anything a deploy replaces.
+ROOT_BIN=/usr/local/sbin/logwatch-root
+ROOT_LIB=/usr/local/lib/logwatch-root
+ROOT_DATA=/var/lib/logwatch-root
+ROOT_RULE=/etc/doas.d/logwatch.conf
+ROOT_MODULES="__init__ config release root_helper suggest unwatched update"
 # On a host deployed by ha-deploy, the program and the service script belong to the deployer.
 ADOPTED=0
 if [ -e "$PREFIX/current" ]; then
@@ -26,11 +34,13 @@ fi
 
 usage() {
 	cat <<EOF
-Usage: sh install.sh [--dry-run] [--grant-log-access] [--src DIR]
+Usage: sh install.sh [--dry-run] [--grant-log-access] [--approvals] [--src DIR]
 
   --dry-run            print every command without running it; changes nothing
   --grant-log-access   give the logwatch user read access (setfacl u:logwatch:r) to each
                        log file in the config that it cannot already read
+  --approvals          install, or update, the root helper and the two doas rules behind Watch
+                       and Ignore on a notification (off by default; deploy/install.md)
   --src DIR            source checkout to install from (default: this script's repo)
 EOF
 }
@@ -39,6 +49,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--dry-run) DRY_RUN=1 ;;
 		--grant-log-access) GRANT=1 ;;
+		--approvals) APPROVALS=1 ;;
 		--src)
 			[ $# -ge 2 ] || { echo "install.sh: --src needs a directory" >&2; exit 2; }
 			SRC=$2
@@ -128,6 +139,38 @@ else
 	note "kept your $CONFD"
 fi
 [ "$ADOPTED" -eq 1 ] || run install -m 0755 "$SRC/deploy/logwatch.initd" $INITD
+
+say "Approvals helper"
+if [ "$APPROVALS" -eq 1 ]; then
+	[ -x /usr/bin/python3 ] || run apk add --no-cache python3 # the helper names this one, not the PATH
+	/usr/bin/python3 -I -c 'import yaml' 2>/dev/null || run apk add --no-cache py3-yaml
+	[ -x /usr/bin/doas ] || run apk add --no-cache doas
+	run rm -f $ROOT_RULE # no rule while the helper is being replaced; the last step puts it back
+	run rm -rf $ROOT_LIB
+	run install -d -m 0755 -o root -g root /usr/local/sbin $ROOT_LIB $ROOT_LIB/logwatch /etc/doas.d
+	for m in $ROOT_MODULES; do
+		run install -m 0644 -o root -g root "$SRC/src/logwatch/$m.py" "$ROOT_LIB/logwatch/$m.py"
+	done
+	run install -m 0755 -o root -g root "$SRC/deploy/logwatch-root" $ROOT_BIN
+	run install -d -m 0700 -o root -g root $ROOT_DATA # its count of changes per day
+	run /usr/bin/python3 -IB -c "import sys; sys.path.insert(0, '$ROOT_LIB'); import logwatch.root_helper"
+	run doas -C "$SRC/deploy/logwatch.doas"
+	run install -m 0400 -o root -g root "$SRC/deploy/logwatch.doas" $ROOT_RULE
+	note "the logwatch user may now run these two commands as root, and nothing else:"
+	grep '^permit' "$SRC/deploy/logwatch.doas" | while IFS= read -r rule; do note "  $rule"; done
+	note "to turn that off: rm $ROOT_RULE"
+elif [ -e $ROOT_BIN ]; then
+	stale=0
+	cmp -s "$SRC/deploy/logwatch-root" $ROOT_BIN || stale=1
+	for m in $ROOT_MODULES; do cmp -s "$SRC/src/logwatch/$m.py" "$ROOT_LIB/logwatch/$m.py" || stale=1; done
+	if [ "$stale" -eq 1 ]; then
+		note "left $ROOT_BIN alone; it differs from this checkout. To update it, add --approvals"
+	else
+		note "$ROOT_BIN is installed and current"
+	fi
+else
+	note "not installed (the default); --approvals installs it"
+fi
 
 say "Log read access"
 if [ "$DRY_RUN" -eq 1 ] && [ ! -x "$LW" ]; then
