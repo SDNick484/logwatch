@@ -202,7 +202,7 @@ first-seen notice for anything new; the digest still lists it. The first read af
 only records what is there. ha-deploy rewrites the file when its listener starts or reloads and on
 each poll run (every 5 minutes by default), so the notice follows an adoption by a few minutes.
 
-A file that is missing, unreadable, larger than 256 KiB, or not in the documented shape counts as
+A file that is missing, unreadable, larger than 256 KiB, or not in the expected shape counts as
 no change, with one line in `/var/log/logwatch/error.log`. logwatch writes nothing there.
 
 ## Read reports in Home Assistant (optional)

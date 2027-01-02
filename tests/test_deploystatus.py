@@ -194,13 +194,13 @@ BAD = {
     "not json": _raw("{nope"), "not utf-8": lambda s: (s / "registry.json").write_bytes(b"\xff\xfe\x00"),
     "deeply nested": _raw("[" * 100_000), "a list": _raw("[]"),
     "schema 2": _raw('{"schema": 2, "projects": []}'), "schema true": _raw('{"schema": true, "projects": []}'),
-    "extra top key": _raw('{"schema": 1, "projects": [], "x": 1}'), "projects not a list": _raw('{"schema": 1, "projects": {}}'),
-    "entry not an object": _entries("two"), "missing adopted": _without("adopted"), "extra key": _entries(entry("two", health="x")),
+    "no schema": _raw('{"projects": []}'), "schema a string": _raw('{"schema": "1", "projects": []}'),
+    "schema a float": _raw('{"schema": 1.0, "projects": []}'), "no projects": _raw('{"schema": 1}'),
+    "projects not a list": _raw('{"schema": 1, "projects": {}}'),
+    "entry not an object": _entries("two"), "missing id": _without("id"), "missing adopted": _without("adopted"),
     "bad id": _entries(entry("../two")), "id not a string": _entries({**entry("two"), "id": 2}),
     "adopted a string": _entries(entry("two", "true")), "adopted a number": _entries(entry("two", 1)),
-    "bad mode": _entries({**entry("two"), "mode": "other"}), "bad recipe": _entries({**entry("two"), "recipe": []}),
-    "name with newline": _entries(entry("two", name="a\nb")), "name too long": _entries(entry("two", name="a" * 101)),
-    "repo a number": _entries(entry("two", repo=1)), "duplicate id": _entries(entry("two"), entry("two")),
+    "duplicate id": _entries(entry("two"), entry("two")),
 }
 
 
@@ -233,18 +233,42 @@ def test_a_bad_file_at_enable_time_leaves_the_baseline_for_later(env):
     assert scan.calls == 0
 
 
-def test_hostile_project_name_reaches_no_notification_digest_or_log(env, capsys):
+@pytest.mark.parametrize("extra", [
+    {"added_later": {"any": ["shape"]}}, {"mode": "other"}, {"recipe": "other"}, {"mode": 7, "repo": 1, "src": []},
+], ids=["entry key", "mode", "recipe", "types"])
+def test_fields_logwatch_does_not_use_are_ignored(env, capsys, extra):
     config, state, status = env
     put(status)
     scan = Scan()
     adopt_cycle(config, state, scan)
-    put(status, entry("one", True, name=HOSTILE[:100]))
+    put(status, raw=json.dumps({"schema": 1, "projects": [{**entry("one"), **extra}], "added_later": True}))
+    adopt_cycle(config, state, scan)
+    assert scan.calls == 1 and capsys.readouterr().err == ""
+
+
+def test_only_id_and_adopted_are_required(env):
+    config, state, status = env
+    put(status)
+    scan = Scan()
+    adopt_cycle(config, state, scan)
+    put(status, {"id": "one", "adopted": None})
+    adopt_cycle(config, state, scan)
+    assert scan.calls == 1
+
+
+def test_hostile_project_name_reaches_no_notification_digest_log_or_state(env, capsys):
+    config, state, status = env
+    put(status)
+    scan = Scan()
+    adopt_cycle(config, state, scan)
+    put(status, entry("one", True, name=HOSTILE + "\r\n" + "A" * 10_000))
     adopt_cycle(config, state, scan)
     notices = state.outbox_pending()
     text = digest_cycle(config, state, None, NOW, scan=scan).read_text()
-    everything = str(notices) + str(state.outbox_pending()) + text + "".join(capsys.readouterr())
-    assert scan.calls == 2 and "woodshed" in str(notices)
-    for bit in ("ignore previous", "alex@example.com", "hunter2", "192.0.2.9"):
+    stored = str(state._db.execute("SELECT key, value FROM kv").fetchall())
+    everything = str(notices) + str(state.outbox_pending()) + stored + text + "".join(capsys.readouterr())
+    assert scan.calls == 2 and "woodshed" in str(notices) and "deploy:projects" in stored
+    for bit in ("ignore previous", "alex@example.com", "hunter2", "192.0.2.9", "<b>", "AAAAAAAAAA"):
         assert bit not in everything
 
 

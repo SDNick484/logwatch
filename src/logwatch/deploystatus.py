@@ -4,8 +4,10 @@ The file is ha-deploy's (`registry_summary` in hadeploy/status.py; "Registry sum
 
     {"schema": 1, "projects": [{"id", "name", "mode", "recipe", "repo", "src", "adopted"}]}
 
-It is another program's output, so anything but that shape is refused whole. Only the ids and
-`adopted` are returned: names, repos, and paths are checked and dropped, so they reach nothing.
+It is another program's output. Only `schema`, `projects`, and each project's `id` and `adopted`
+are used, and if one of those is wrong the file is refused whole. Everything else, known or new,
+is neither checked nor kept: ha-deploy adds fields and values without raising `schema`, and what
+is never read reaches nothing.
 """
 from __future__ import annotations
 
@@ -17,9 +19,6 @@ import stat
 FILENAME = "registry.json"
 MAX_BYTES = 256 * 1024  # well over a thousand projects
 _ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
-_KEYS = {"id", "name", "mode", "recipe", "repo", "src", "adopted"}
-_MODES = ("recipe", "release", "compose")
-_RECIPES = ("copy", "node", "wheel", "release", "compose")
 
 
 class RegistryProblem(Exception):
@@ -45,13 +44,10 @@ def _read(path: str) -> bytes:
 
 
 def _entry_ok(e: object) -> bool:
-    if not isinstance(e, dict) or set(e) != _KEYS:
+    if not isinstance(e, dict) or "adopted" not in e:
         return False
-    name, adopted = e["name"], e["adopted"]
-    return (isinstance(e["id"], str) and _ID_RE.fullmatch(e["id"]) is not None
-            and isinstance(name, str) and 0 < len(name) <= 100 and "\n" not in name and "\r" not in name
-            and e["mode"] in _MODES and e["recipe"] in _RECIPES
-            and all(e[k] is None or isinstance(e[k], str) for k in ("repo", "src"))
+    pid, adopted = e.get("id"), e["adopted"]
+    return (isinstance(pid, str) and _ID_RE.fullmatch(pid) is not None
             and (adopted is None or isinstance(adopted, bool)))
 
 
@@ -64,8 +60,8 @@ def read_registry(directory: str) -> dict[str, bool | None]:
     except (ValueError, RecursionError) as e:
         raise RegistryProblem(f"{path} is not JSON") from e
     wrong = RegistryProblem(f"{path} does not have the documented shape (schema 1)")
-    if not (isinstance(data, dict) and set(data) == {"schema", "projects"}
-            and type(data["schema"]) is int and data["schema"] == 1 and isinstance(data["projects"], list)):
+    if not (isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == 1
+            and isinstance(data.get("projects"), list)):
         raise wrong
     if not all(_entry_ok(e) for e in data["projects"]):
         raise wrong
