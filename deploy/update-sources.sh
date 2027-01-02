@@ -83,7 +83,10 @@ logs=$(mktemp)
 "$LW" list-logs "$CONF" >"$logs"
 while IFS= read -r f; do
 	case "$f" in /var/log/logwatch/*) continue ;; esac
-	if [ -e "$f" ] && ! can r "$f" && ! grep -qxF -e "$f" "$added"; then printf '%s\n' "$f" >>"$added"; fi
+	case "$(log_state "$f")" in
+		readable | missing) ;;
+		*) grep -qxF -e "$f" "$added" || printf '%s\n' "$f" >>"$added" ;;
+	esac
 done <"$logs"
 if [ "$changed" -eq 0 ] && [ ! -s "$added" ]; then
 	echo
@@ -93,16 +96,20 @@ fi
 
 say "Log read access"
 while IFS= read -r f; do
-	if [ ! -e "$f" ]; then
-		note "missing (logwatch will start reading it once the app writes it): $f"
-	elif can r "$f"; then
-		note "readable: $f"
-	elif confirm "   logwatch cannot read $f. Add a read-only ACL for it? [y/N]" n; then
-		grant_read "$f"
-		can r "$f" || note "STILL not readable: $f (the filesystem may not support ACLs)"
-	else
-		note "left as is; logwatch reports an unreadable log as a low alert"
-	fi
+	state=$(log_state "$f")
+	case "$state" in
+		missing) note "missing (logwatch will start reading it once the app writes it): $f" ;;
+		readable) note "readable: $f" ;;
+		unreadable)
+			if confirm "   logwatch cannot read $f. Add a read-only ACL for it? [y/N]" n; then
+				grant_read "$f"
+				[ "$(log_state "$f")" = readable ] || note "STILL not readable: $f (the filesystem may not support ACLs)"
+			else
+				note "left as is; logwatch reports an unreadable log as a low alert"
+			fi
+			;;
+		*) note "logwatch cannot read $f, and no ACL is offered for it (${state#refused: })" ;;
+	esac
 done <"$added"
 
 if [ "$changed" -eq 0 ]; then
@@ -112,7 +119,8 @@ if [ "$changed" -eq 0 ]; then
 fi
 
 say "Config check (as the logwatch user)"
-sh -c "set -a; . $CONFD; set +a; exec su logwatch -s /bin/sh -c '$LW check-config $CONF'" ||
+# In a session of its own, without this terminal: it runs as another user.
+sh -c "set -a; . $CONFD; set +a; out=\$(setsid su logwatch -s /bin/sh -c '$LW check-config $CONF' </dev/null 2>&1); rc=\$?; printf '%s\n' \"\$out\"; exit \$rc" ||
 	note "check-config reported a problem (see above)"
 
 say "Restart"

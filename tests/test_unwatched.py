@@ -56,6 +56,18 @@ def test_new_file_next_to_a_declared_log(tmp_path):
     assert u.logs == (NewLog("tracker", str(app / "access.log"), "combined"),)
 
 
+def test_a_link_next_to_a_declared_log_is_not_offered(tmp_path):
+    app, moved = tmp_path / "app", tmp_path / "moved"
+    moved.mkdir()
+    (moved / "app.log").write_text("")
+    (moved / "access.log").write_text("")
+    (moved / "link.log").symlink_to(moved / "access.log")
+    app.symlink_to(moved)  # the directory itself may be one: the config declares it
+    run, initd = box(tmp_path, {})
+    u = find_unwatched(config(src("tracker", str(app / "app.log"))), run, initd)
+    assert u.logs == (NewLog("tracker", str(app / "access.log"), "combined"),)
+
+
 def test_var_log_itself_and_own_logs_are_not_listed(tmp_path):
     run, initd = box(tmp_path, {})
     cfg = config(src("matinee", "/var/log/matinee.log"), src("logwatch", "/var/log/logwatch/error.log", service=False))

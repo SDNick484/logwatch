@@ -14,12 +14,13 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
-import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import httpx
 
@@ -112,6 +113,25 @@ def _describe(answer: dict) -> tuple[str, str]:
     return title, ". ".join(parts)
 
 
+@contextmanager
+def _deadline(seconds: float) -> Iterator[None]:
+    """Raise TapsProblem if the body takes longer, wherever it is: httpx limits each read, not the request.
+    Main thread only, which is where the service makes its passes."""
+    def ring(signum, frame):  # noqa: ARG001
+        raise TapsProblem("the answer took too long")
+
+    before = signal.signal(signal.SIGALRM, ring)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds, 1.0)  # again each second, should a cleanup swallow one
+        yield
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:  # it may ring just before that
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
+
+
 class Approver:
     def __init__(self, config: Config, ha_token: str, http_client: httpx.Client | None = None, run: Run = run_helper):
         assert config.approvals is not None
@@ -181,19 +201,17 @@ class Approver:
 
     def _read(self) -> list:
         """The entity's `taps` attribute, as it came. Raises TapsProblem."""
-        body, end = b"", time.monotonic() + READ_S
+        body = b""
         try:
             # iter_raw and identity: a small compressed answer must not become a large one
-            with self._http.stream("GET", self._url, headers={"Authorization": f"Bearer {self._token}",
-                                                              "Accept-Encoding": "identity"}) as resp:
+            with _deadline(READ_S), self._http.stream("GET", self._url, headers={"Authorization": f"Bearer {self._token}",
+                                                                              "Accept-Encoding": "identity"}) as resp:
                 if resp.status_code != 200:
                     raise TapsProblem(f"HTTP {resp.status_code}")
                 for chunk in resp.iter_raw(8192):
                     body += chunk
                     if len(body) > MAX_BYTES:
                         raise TapsProblem(f"the answer is larger than {MAX_BYTES} bytes")
-                    if time.monotonic() > end:
-                        raise TapsProblem("the answer took too long")
         except httpx.HTTPError as e:
             raise TapsProblem(type(e).__name__) from e
         try:

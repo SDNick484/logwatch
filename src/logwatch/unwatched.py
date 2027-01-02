@@ -6,8 +6,10 @@ as `suggest-config` and lists the directories of logs that are already declared.
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .config import Config, LogFile
 from .release import script_dir
@@ -51,18 +53,38 @@ def guess_format(path: str) -> str:
     return "combined" if "access" in os.path.basename(path) else "plain"
 
 
-def _sibling_logs(directory: str) -> list[str]:
-    """Other *.log files next to a declared log. Only app directories, never /var/log itself."""
+def _open_list(directory: str) -> int:
+    return os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+
+
+def _sibling_logs(directory: str, open_list: Callable[[str], int]) -> list[str]:
+    """Other *.log files next to a declared log. Only app directories, never /var/log itself, and no links."""
     if directory in ("/", "/var/log") or directory.rstrip("/") == OWN_LOG_DIR:
         return []
     try:
-        names = sorted(n for n in os.listdir(directory) if n.endswith(".log"))
+        fd = open_list(directory)
     except OSError:
         return []
-    return [os.path.join(directory, n) for n in names if os.path.isfile(os.path.join(directory, n))]
+    try:
+        names = sorted(n for n in os.listdir(fd) if n.endswith(".log"))
+        return [os.path.join(directory, n) for n in names if _is_file(fd, n)]
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
 
 
-def find_unwatched(config: Config, run_dir: Path = RUN_DIR, initd_dir: Path = INITD_DIR) -> Unwatched:
+def _is_file(dir_fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def find_unwatched(
+    config: Config, run_dir: Path = RUN_DIR, initd_dir: Path = INITD_DIR, open_list: Callable[[str], int] = _open_list,
+) -> Unwatched:
+    """`open_list` opens a directory for listing, or raises OSError. root_helper.py passes one that follows no link."""
     ignored = set(config.not_watched)
     declared = {lf.path for s in config.sources for lf in s.logs}
     owner: dict[str, str] = {}  # running service name -> declared source name
@@ -91,7 +113,7 @@ def find_unwatched(config: Config, run_dir: Path = RUN_DIR, initd_dir: Path = IN
 
     for s in config.sources:
         for directory in sorted({os.path.dirname(lf.path) for lf in s.logs}):
-            for p in _sibling_logs(directory):
+            for p in _sibling_logs(directory, open_list):
                 if wanted(p):
                     logs.setdefault(p, NewLog(s.name, p, guess_format(p)))
 

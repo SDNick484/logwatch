@@ -24,7 +24,7 @@ ROOT_BIN=/usr/local/sbin/logwatch-root
 ROOT_LIB=/usr/local/lib/logwatch-root
 ROOT_DATA=/var/lib/logwatch-root
 ROOT_RULE=/etc/doas.d/logwatch.conf
-ROOT_MODULES="__init__ config release root_helper suggest unwatched update"
+ROOT_MODULES="__init__ config limits release root_helper suggest unwatched update"
 # On a host deployed by ha-deploy, the program and the service script belong to the deployer.
 ADOPTED=0
 if [ -e "$PREFIX/current" ]; then
@@ -38,7 +38,8 @@ Usage: sh install.sh [--dry-run] [--grant-log-access] [--approvals] [--src DIR]
 
   --dry-run            print every command without running it; changes nothing
   --grant-log-access   give the logwatch user read access (setfacl u:logwatch:r) to each
-                       log file in the config that it cannot already read
+                       log file in the config that it cannot already read. Not through symbolic
+                       links: declare the real path of the log
   --approvals          install, or update, the root helper and the two doas rules behind Watch
                        and Ignore on a notification (off by default; deploy/install.md)
   --src DIR            source checkout to install from (default: this script's repo)
@@ -186,20 +187,24 @@ else
 	blocked=0
 	while IFS= read -r f; do
 		case "$f" in /var/log/logwatch/*) continue ;; esac
-		if [ ! -e "$f" ]; then
-			note "missing (fix the path in the config, or ignore until the app writes it): $f"
-		elif can r "$f"; then
-			:
-		elif [ "$GRANT" -eq 1 ]; then
-			grant_read "$f"
-			if [ "$DRY_RUN" -eq 0 ] && ! can r "$f"; then
-				blocked=1
-				note "STILL not readable by logwatch: $f"
-			fi
-		else
-			blocked=1
-			note "not readable by logwatch: $f"
-		fi
+		state=$(log_state "$f")
+		case "$state" in
+			missing) note "missing (fix the path in the config, or ignore until the app writes it): $f" ;;
+			readable) ;;
+			unreadable)
+				if [ "$GRANT" -eq 0 ]; then
+					blocked=1
+					note "not readable by logwatch: $f"
+				else
+					grant_read "$f"
+					if [ "$DRY_RUN" -eq 0 ] && [ "$(log_state "$f")" != readable ]; then
+						blocked=1
+						note "STILL not readable by logwatch: $f"
+					fi
+				fi
+				;;
+			*) note "not readable by logwatch, and given no ACL: $f (${state#refused: })" ;;
+		esac
 	done <"$list"
 	rm -f "$list"
 	if [ "$blocked" -eq 1 ] && [ "$GRANT" -eq 1 ]; then
@@ -213,7 +218,8 @@ else
 fi
 
 say "Config check (as the logwatch user)"
-run sh -c "set -a; . $CONFD; set +a; exec su logwatch -s /bin/sh -c '$LW check-config $ETC/config.yaml'" ||
+# In a session of its own, without this terminal: it runs as another user.
+run sh -c "set -a; . $CONFD; set +a; out=\$(setsid su logwatch -s /bin/sh -c '$LW check-config $ETC/config.yaml' </dev/null 2>&1); rc=\$?; printf '%s\n' \"\$out\"; exit \$rc" ||
 	note "check-config reported a problem (see above); fix it before starting"
 
 if [ "$ADOPTED" -eq 1 ]; then

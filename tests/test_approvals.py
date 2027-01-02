@@ -2,7 +2,11 @@
 import json
 import os
 import re
+import signal
+import socket
 import stat
+import threading
+import time
 from dataclasses import replace
 from datetime import timedelta
 
@@ -267,6 +271,34 @@ def test_unreachable_or_missing_entity_is_said_once_and_recovers(env, capsys):
     entity.raw, entity.taps = None, [watch]
     approver.cycle(state, NOW)
     assert len(helper.calls) == 1
+
+
+def test_one_deadline_for_the_headers_and_the_body(env, monkeypatch):
+    config, state, _, helper, _ = env
+    offers(config, state)
+    monkeypatch.setattr(approvals, "READ_S", 0.5)
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    def drip():  # never silent for long, and never done
+        conn, _ = server.accept()
+        with conn:
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+            try:
+                for _ in range(40):
+                    conn.sendall(b"X-A: b\r\n")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+    threading.Thread(target=drip, daemon=True).start()
+    notify = replace(config.notify, base_url=f"http://127.0.0.1:{port}")
+    before, start = signal.getsignal(signal.SIGALRM), time.monotonic()
+    with server:
+        Approver(replace(config, notify=notify), "TOKEN", run=helper).cycle(state, NOW)
+    assert time.monotonic() - start < 2
+    assert state.get_kv("approvals:problem") == "the answer took too long"
+    assert signal.getsignal(signal.SIGALRM) == before and signal.getitimer(signal.ITIMER_REAL)[0] == 0
 
 
 # -- what the owner hears ------------------------------------------------------------------

@@ -9,7 +9,7 @@ A small, read-only log watcher for a single Linux host or container.
 
 logwatch only reads. It never restarts, blocks, or edits anything, and neither does the investigator: its tools only read files and tables the config declares. Log text is treated as untrusted data, and nothing reaches a model before redaction.
 
-**The one thing that writes is separate, and off by default.** With `approvals:` in the config and `install.sh --approvals` run by hand, the "Not watched yet" notification carries Watch and Ignore. A tap makes logwatch ask `logwatch-root`, a small root-owned helper, through two fixed doas rules. The helper trusts nothing but its own scan: it adds that one entry to `/etc/logwatch/config.yaml` (or to `not_watched:`), keeps a backup, runs `check-config`, puts the backup back if that fails, and restarts logwatch. It applies at most 5 changes in 24 hours, never grants file access, and never runs a shell. Setup, limits, and the off switch: `deploy/install.md`, "Answer from the notification".
+**The one thing that writes is separate, and off by default.** With `approvals:` in the config and `install.sh --approvals` run by hand, the "Not watched yet" notification carries Watch and Ignore. A tap makes logwatch ask `logwatch-root`, a small root-owned helper, through two fixed doas rules. The helper trusts nothing but its own scan: it adds that one entry to `/etc/logwatch/config.yaml` (or to `not_watched:`), keeps a backup, runs `check-config` (a guard against mistakes), puts the backup back if that fails, and restarts logwatch. It applies at most 5 changes in 24 hours, never grants file access, and never runs a shell. Setup, limits, and the off switch: `deploy/install.md`, "Answer from the notification".
 
 ## Quick start (development)
 
@@ -50,6 +50,8 @@ A deploy never writes `/etc/logwatch/` or `/etc/conf.d/logwatch`. New default ru
   . /opt/logwatch/current/deploy/log-access.sh
   grant_read /var/log/example-app/app.log )
 ```
+
+The grant follows no symbolic link, in any part of the path: give it, and the config, the real path of the log.
 
 The registry line on the host (`/etc/ha-deploy/projects.conf`), with `<owner>` the GitHub owner and `<port>` the host's own choice, the same as `LOGWATCH_HEALTH_PORT`:
 

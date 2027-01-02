@@ -5,6 +5,9 @@
 import sys
 
 sys.path.insert(0, "/usr/local/lib/logwatch-root")
+from logwatch import limits  # noqa: E402
+
+limits.reset()  # before the other imports: the caller's timers and limits are still on. main() does it again
 from logwatch.root_helper import main  # noqa: E402
 
 sys.exit(main(sys.argv[1:]))

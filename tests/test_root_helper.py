@@ -1,7 +1,9 @@
 """The root helper, against a fake host. Everything the logwatch user can write is hostile input here."""
+import errno
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -18,6 +20,8 @@ from openrc_box import box
 ROOT = Path(__file__).resolve().parent.parent
 T1, T2 = "a" * 32, "b" * 32
 NOW = 1_800_000_000.0
+LOGWATCH = 4242  # the logwatch user's id, and its group's, on the fake host
+ACL = "system.posix_acl_access"
 CONFIG = """\
 # my config, with comments
 state_dir: {state}
@@ -57,7 +61,7 @@ class Box:
         self.checks, self.restarts, self.failure = [], [], None
         self.host = Host(config=str(self.config), ledger_dir=str(self.ledger), run_dir=str(self.run), initd_dir=str(self.initd),
                          system_dirs=(*rh.SYSTEM_DIRS, str(self.logs)), owner=os.getuid(), check=self.check,
-                         restart=self.restart, now=lambda: NOW)
+                         restart=self.restart, now=lambda: NOW, user_ids=lambda: (LOGWATCH, {LOGWATCH}), pending_owner=os.getuid)
         self.before = self.config.read_bytes()
 
     def check(self, path):
@@ -162,20 +166,34 @@ def test_malformed_pending_item(b, raw):
 
 def test_pending_file_is_opened_without_trust(b, tmp_path):
     pending = b.state / rh.PENDING
-    b.refuses("cannot read the pending item")  # missing
+    unreadable = "^the pending item is not readable$"  # one answer, whatever is there instead
+    b.refuses(unreadable)  # missing
     pending.write_text("x" * (rh.MAX_PENDING_BYTES + 1))
-    b.refuses("too large")
+    b.refuses(unreadable)
     pending.unlink()
+    pending.mkdir()
+    b.refuses(unreadable)
+    pending.rmdir()
     (tmp_path / "elsewhere").write_text(json.dumps({"token": T1, "kind": "service", "item": "woodshed", "expires": NOW + 9}))
     pending.symlink_to(tmp_path / "elsewhere")
-    b.refuses("cannot read the pending item")
+    b.refuses(unreadable)
+    pending.unlink()
+    pending.symlink_to(tmp_path / "nowhere")
+    b.refuses(unreadable)
+    pending.unlink()
+    os.link(tmp_path / "elsewhere", pending)
+    b.refuses(unreadable)
     pending.unlink()
     os.mkfifo(pending)  # must not hang
-    b.refuses("not a regular file")
+    b.refuses(unreadable)
     pending.unlink()
+    b.pend("woodshed")
+    b.host = replace(b.host, pending_owner=lambda: LOGWATCH)
+    b.refuses(unreadable)
+    b.host = replace(b.host, pending_owner=os.getuid)
     b.state.rename(tmp_path / "moved")
     b.state.symlink_to(tmp_path / "moved")
-    b.refuses("symbolic link")
+    b.refuses(unreadable)
 
 
 # -- services -------------------------------------------------------------------------------
@@ -204,6 +222,35 @@ def test_service_that_is_not_running(b, tmp_path):
     b.refuses("not running", verb="ignore")
 
 
+def test_pid_file_behind_a_link_does_not_count(b, tmp_path):
+    record = b.run / "daemons" / "woodshed" / "001"
+    (tmp_path / "pids").mkdir()
+    (tmp_path / "pids" / "app.pid").write_text(f"{os.getpid()}\n")
+    (tmp_path / "linked").symlink_to(tmp_path / "pids")
+    record.write_text(record.read_text().replace(f"{tmp_path}/app.pid", f"{tmp_path}/linked/app.pid"))
+    b.pend("woodshed")
+    b.refuses("not running")
+    record.write_text(record.read_text().replace(f"{tmp_path}/linked/app.pid", f"{tmp_path}/pids//app.pid"))
+    assert apply(b.host, "watch", T1)["result"] == "watched"
+
+
+def test_pid_file_under_var_run_counts(b, tmp_path, monkeypatch):
+    record = b.run / "daemons" / "woodshed" / "001"
+    (tmp_path / "real-run").mkdir()
+    (tmp_path / "real-run" / "app.pid").write_text(f"{os.getpid()}\n")
+    (tmp_path / "var").mkdir()
+    var_run = tmp_path / "var" / "run"
+    monkeypatch.setattr(rh, "VAR_RUN", (str(var_run), f"{tmp_path}/real-run"))
+    record.write_text(record.read_text().replace(f"{tmp_path}/app.pid", f"{var_run}/app.pid"))
+    b.pend("woodshed")
+    var_run.symlink_to(tmp_path)  # a link to some other place is a link like any other
+    (tmp_path / "app.pid").write_text(f"{os.getpid()}\n")
+    b.refuses("not running")
+    var_run.unlink()
+    var_run.symlink_to("../real-run")
+    assert apply(b.host, "watch", T1)["result"] == "watched"
+
+
 def test_service_logs_that_fail_the_checks_are_left_out(b):
     log = b.logs / "woodshed/app.log"
     log.unlink()
@@ -227,19 +274,27 @@ def test_log_that_is_gone_or_not_offered(b):
         b.refuses("gone, or it is already")
 
 
-def test_log_symlink_is_refused(b, tmp_path):
+def test_log_symlink_is_refused_wherever_it_leads(b, tmp_path):
     (tmp_path / "secret").write_text("x")
-    (b.logs / "tracker/evil.log").symlink_to(tmp_path / "secret")
-    log_case(b, b.logs / "tracker/evil.log")
-    b.refuses("symbolic link")
-    b.refuses("symbolic link", verb="ignore")
+    for target in ("secret", "nothing", "."):
+        link = b.logs / "tracker/evil.log"
+        link.symlink_to(tmp_path / target)
+        log_case(b, link)
+        b.refuses("gone, or it is already")
+        b.refuses("gone, or it is already", verb="ignore")
+        with pytest.raises(Refused, match="symbolic link"):
+            rh._check_log(b.host, str(link), None)
+        link.unlink()
 
 
 def test_log_in_a_linked_directory_is_refused(b, tmp_path):
     (b.logs / "tracker").rename(tmp_path / "moved")
     (b.logs / "tracker").symlink_to(tmp_path / "moved")
-    log_case(b, b.logs / "tracker/access.log")
-    b.refuses("symbolic link")
+    for name in ("access.log", "none.log"):  # the same answer, whatever is there
+        log_case(b, b.logs / "tracker" / name)
+        b.refuses("gone, or it is already")
+    with pytest.raises(Refused, match="symbolic link"):
+        rh._check_log(b.host, f"{b.logs}/tracker/access.log", None)
 
 
 def test_hard_link_and_open_directory_are_refused(b, tmp_path):
@@ -250,6 +305,43 @@ def test_hard_link_and_open_directory_are_refused(b, tmp_path):
     (b.logs / "tracker").chmod(0o777)
     log_case(b, b.logs / "tracker/access.log")
     b.refuses("anyone can write")
+
+
+def acl(*entries):
+    """An access ACL as the kernel stores it, from (tag, permissions, id)."""
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in sorted(entries))
+
+
+OWNER, NAMED_USER, GROUP, NAMED_GROUP, MASK, OTHER, NO_ID = 1, 2, 4, 8, 16, 32, 0xFFFFFFFF
+
+
+def test_directory_that_logwatch_can_write_is_refused(b):
+    app = b.logs / "tracker"
+    log_case(b, app / "access.log")
+    b.host = replace(b.host, user_ids=lambda: (LOGWATCH, {LOGWATCH, app.stat().st_gid}))
+    app.chmod(0o775)
+    b.refuses("logwatch can write")
+    b.host = replace(b.host, user_ids=lambda: (app.stat().st_uid, {LOGWATCH}))
+    app.chmod(0o555)  # its owner can change that
+    b.refuses("logwatch can write")
+
+
+@pytest.mark.parametrize("entry", [(NAMED_USER, 7, LOGWATCH), (NAMED_GROUP, 7, LOGWATCH)])
+def test_directory_that_logwatch_can_write_through_an_acl_is_refused(b, entry):
+    app = b.logs / "tracker"
+    log_case(b, app / "access.log")
+    os.setxattr(app, ACL, acl((OWNER, 7, NO_ID), entry, (GROUP, 5, NO_ID), (MASK, 7, NO_ID), (OTHER, 5, NO_ID)))
+    b.refuses("logwatch can write")
+    os.setxattr(app, ACL, acl((OWNER, 7, NO_ID), entry, (GROUP, 5, NO_ID), (MASK, 5, NO_ID), (OTHER, 5, NO_ID)))
+    apply(b.host, "watch", T1)  # the mask takes the write permission away
+
+
+def test_directory_that_logwatch_reads_through_its_group_is_fine(b):
+    app = b.logs / "tracker"
+    log_case(b, app / "access.log")
+    b.host = replace(b.host, user_ids=lambda: (LOGWATCH, {LOGWATCH, app.stat().st_gid}))
+    app.chmod(0o750)
+    assert apply(b.host, "watch", T1)["result"] == "watched"
 
 
 def test_directory_named_like_a_log_is_not_offered(b):
@@ -309,6 +401,87 @@ def test_check_that_cannot_run_counts_as_failed(b):
     b.host = replace(b.host, check=boom)
     b.pend("woodshed")
     b.refuses("previous config is back: KeyError")
+
+
+READABLE = acl((OWNER, 6, NO_ID), (NAMED_USER, 4, LOGWATCH), (GROUP, 0, NO_ID), (MASK, 4, NO_ID), (OTHER, 0, NO_ID))
+
+
+def test_the_acl_of_the_config_stays_on_it_and_on_its_backup(b):
+    os.setxattr(b.config, ACL, READABLE)
+    mode = b.config.stat().st_mode
+    b.pend("woodshed")
+    apply(b.host, "watch", T1)
+    for p in (b.config, *b.backups()):
+        assert os.getxattr(p, ACL) == READABLE and p.stat().st_mode == mode
+    b.before, b.failure, b.restarts = b.config.read_bytes(), "bad", []
+    b.backups()[0].unlink()
+    b.pend(b.logs / "tracker/access.log", "log", token=T2)
+    b.refuses("previous config is back", token=T2)
+    assert os.getxattr(b.config, ACL) == READABLE and b.config.stat().st_mode == mode
+
+
+def test_a_config_without_an_acl_gets_none_from_its_directory(b):
+    os.setxattr(b.etc, "system.posix_acl_default",
+                acl((OWNER, 7, NO_ID), (NAMED_USER, 4, LOGWATCH), (GROUP, 5, NO_ID), (MASK, 7, NO_ID), (OTHER, 5, NO_ID)))
+    b.pend("woodshed")
+    apply(b.host, "watch", T1)
+    for p in (b.config, *b.backups()):
+        assert ACL not in os.listxattr(p) and stat.S_IMODE(p.stat().st_mode) == 0o640
+
+
+def test_a_filesystem_without_acls_works(b, monkeypatch):
+    def unsupported(*args, **kw):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    for name in ("getxattr", "setxattr", "removexattr"):
+        monkeypatch.setattr(os, name, unsupported)
+    b.pend("woodshed")
+    assert apply(b.host, "watch", T1)["result"] == "watched"
+
+
+def test_an_error_after_the_swap_puts_the_config_back(b, monkeypatch):
+    real, failed = os.fsync, []
+
+    def fsync(fd):
+        if os.path.samestat(os.fstat(fd), b.etc.stat()):
+            failed.append(b.config.read_bytes() != b.before)
+            raise OSError(errno.EIO, "I/O error")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    b.pend("woodshed")
+    b.refuses("previous config is back")
+    assert failed[0] and b.checks == []
+
+
+def test_a_failed_swap_leaves_nothing_behind(b, monkeypatch):
+    real = os.rename
+
+    def rename(old, new, **kw):
+        if new == "config.yaml":
+            raise OSError(errno.EIO, "I/O error")
+        real(old, new, **kw)
+
+    monkeypatch.setattr(os, "rename", rename)
+    b.pend("woodshed")
+    with pytest.raises(OSError):
+        apply(b.host, "watch", T1)
+    assert b.config.read_bytes() == b.before and [p.name for p in b.etc.iterdir()] == ["config.yaml"]
+
+
+def test_temporary_files_of_an_interrupted_run_are_removed(b, tmp_path):
+    ours = [b.etc / f".config.yaml.{'a' * 16}", b.ledger / f".ledger.{'b' * 16}"]
+    (tmp_path / "elsewhere").write_text("x")
+    link = b.etc / f".config.yaml.{'c' * 16}"
+    link.symlink_to(tmp_path / "elsewhere")
+    others = [b.etc / ".config.yaml.swp", b.etc / f".config.yaml.{'a' * 17}", b.etc / f"xconfig.yaml.{'a' * 16}",
+              b.etc / f".config-yaml.{'a' * 16}", b.etc / f"config.yaml.bak-{'a' * 16}", b.ledger / f".ledger.{'B' * 16}"]
+    for p in (*ours, *others):
+        p.write_text("x")
+    b.pend("woodshed")
+    apply(b.host, "watch", T1)
+    assert not any(p.exists() for p in ours)
+    assert all(p.exists() for p in others) and link.is_symlink() and (tmp_path / "elsewhere").read_text() == "x"
 
 
 def test_an_edit_made_during_the_check_is_not_overwritten(b):
@@ -469,6 +642,68 @@ def test_check_that_hangs_or_never_stops_talking_is_killed():
     assert time.monotonic() - start < 20
 
 
+class Held(subprocess.Popen):
+    """A process that is never reaped, as one that another process traces."""
+
+    def wait(self, timeout=None):
+        assert timeout is not None, "waits with no limit"
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+
+def test_check_that_cannot_be_reaped_counts_as_failed(b):
+    held = []
+
+    def check(path):
+        held.append(Held([sys.executable, "-c", "print('ok')"], stdout=subprocess.PIPE, start_new_session=True))
+        return rh._verdict(held[0], 5.0)
+
+    b.host = replace(b.host, check=check)
+    b.pend("woodshed")
+    b.refuses("previous config is back: it did not finish in time")
+    b.refuses("used before")  # the lock was released
+    subprocess.Popen.wait(held[0])
+
+
+def test_check_that_does_not_start_in_time_counts_as_failed(monkeypatch):
+    monkeypatch.setattr(rh.subprocess, "Popen", lambda *a, **kw: time.sleep(5))
+    monkeypatch.setattr(rh.os.path, "exists", lambda p: p == rh.PYTHONS[0])
+    monkeypatch.setattr(rh.pwd, "getpwnam", lambda n: __import__("pwd").struct_passwd((n, "x", 1, 1, "", "/", "")))
+    monkeypatch.setattr(rh.os, "getgrouplist", lambda n, g: [g])
+    monkeypatch.setattr(rh, "CHECK_S", 0.2)
+    start = time.monotonic()
+    assert rh.check_config("/etc/logwatch/config.yaml") == "it did not finish in time"
+    assert time.monotonic() - start < 3
+
+
+def test_the_lock_is_released_while_a_child_still_has_it_open(b):
+    pids = []
+
+    def restart(run_dir):
+        pids.append(os.fork())
+        if pids[-1] == 0:
+            time.sleep(5)
+            os._exit(0)
+        return True
+
+    b.host = replace(b.host, restart=restart)
+    b.pend("woodshed")
+    apply(b.host, "watch", T1)
+    try:
+        start = time.monotonic()
+        with pytest.raises(Refused, match="used before"):
+            apply(b.host, "watch", T1)
+        assert time.monotonic() - start < 3
+    finally:
+        os.kill(pids[0], 9)
+        os.waitpid(pids[0], 0)
+
+
+def test_the_waits_add_up_to_less_than_the_caller_allows():
+    from logwatch import approvals
+
+    assert rh.TOKEN_WAIT_S + rh.LOCK_WAIT_S + rh.CHECK_S + rh.REAP_WAIT_S < approvals.HELPER_S
+
+
 def test_check_runs_as_the_logwatch_user_without_a_shell(monkeypatch):
     import pwd
 
@@ -568,6 +803,91 @@ def test_harden_undoes_what_a_caller_leaves_behind():
         "os.write(out, b'ok' if ok else b'no')\n")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert r.stdout == "ok", r.stderr
+
+
+LIMITED = (  # what a caller can leave behind: timers, signals, and limits
+    "import os, resource, signal, sys\n"
+    "for t in (signal.ITIMER_REAL, signal.ITIMER_VIRTUAL, signal.ITIMER_PROF): signal.setitimer(t, 1000)\n"
+    "for s in (signal.SIGUSR1, signal.SIGCHLD): signal.signal(s, signal.SIG_IGN)\n"
+    "def soft(name, n):\n"
+    "    which = getattr(resource, 'RLIMIT_' + name)\n"
+    "    resource.setrlimit(which, (n, resource.getrlimit(which)[1]))\n"
+    "for name, n in dict(CPU=100, FSIZE=100, DATA=2**32, AS=2**32, STACK=2**20, NOFILE=32, NPROC=4000, CORE=0).items(): soft(name, n)\n")
+STATE = (
+    "def state():\n"
+    "    limits = {n: resource.getrlimit(getattr(resource, 'RLIMIT_' + n)) for n in ('CPU', 'FSIZE', 'DATA', 'AS', 'NPROC')}\n"
+    "    return {'timers': [signal.getitimer(t)[0] for t in (signal.ITIMER_REAL, signal.ITIMER_VIRTUAL, signal.ITIMER_PROF)],\n"
+    "            'lifted': all(soft == hard for soft, hard in limits.values()),\n"
+    "            'files': resource.getrlimit(resource.RLIMIT_NOFILE)[0], 'stack': resource.getrlimit(resource.RLIMIT_STACK)[0],\n"
+    "            'ignored': [l.split()[1] for l in open('/proc/self/status') if l.startswith('SigIgn')][0]}\n")
+CLEAN = {"timers": [0.0, 0.0, 0.0], "lifted": True, "files": 1024, "stack": 8 * 1024 * 1024}
+
+
+def ignores(state, *signals):
+    return all(int(state["ignored"], 16) >> (s - 1) & 1 for s in signals)
+
+
+def test_harden_lifts_the_limits_and_stops_the_timers_of_the_caller():
+    code = LIMITED + STATE + "import json\nfrom logwatch import root_helper as rh\nrh._harden()\nprint(json.dumps(state()))\n"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    got = json.loads(r.stdout)
+    assert CLEAN.items() <= got.items()
+    assert ignores(got, rh.signal.SIGPROF, rh.signal.SIGVTALRM, rh.signal.SIGXCPU, rh.signal.SIGTTIN, rh.signal.SIGTTOU)
+
+
+def test_the_launcher_does_that_before_its_other_imports(installed):
+    lib, launcher = installed
+    head, rest = launcher.split("from logwatch.root_helper import main")
+    assert "import" not in rest
+    r = python(LIMITED + STATE + "import json\n" + head + "\nprint(json.dumps([state(), sorted(sys.modules)]))")
+    assert r.returncode == 0, r.stderr
+    got, modules = json.loads(r.stdout)
+    assert CLEAN.items() <= got.items() and not {"yaml", "subprocess", "logwatch.config"} & set(modules)
+
+
+def test_it_is_not_the_first_to_go_when_memory_runs_out():
+    code = ("from logwatch import limits\n"
+            "def put(n):\n    with open('/proc/self/oom_score_adj', 'w') as f: f.write(n)\n"
+            "def get():\n    return open('/proc/self/oom_score_adj').read()\n"
+            "put('900')\n"
+            "try: put('0')\nexcept OSError: pass\n"  # as low as this process may go
+            "low = get()\nput('900')\nlimits.reset()\nprint(get() == low)")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert r.stdout == "True\n", r.stderr
+
+
+def test_a_limit_that_cannot_be_lifted_is_refused(monkeypatch, capsys):
+    code = ("import resource\nresource.setrlimit(resource.RLIMIT_CPU, (100, 200))\nfrom logwatch import limits\n"
+            "left = limits.reset()\nhard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"
+            "print((left, hard) in ((None, resource.RLIM_INFINITY), ('CPU', 200)))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert r.stdout == "True\n", r.stderr
+    monkeypatch.setattr(rh, "_harden", lambda: "CPU")
+    monkeypatch.setattr(rh.os, "getuid", lambda: 0)
+    monkeypatch.setattr(rh.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(rh, "apply", lambda *a: pytest.fail("applied"))
+    assert rh.main(["watch"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"result": "refused", "reason": "the CPU limit it was started with cannot be lifted"}
+
+
+def test_the_restarted_service_inherits_nothing_from_the_caller(tmp_path):
+    (tmp_path / "started").mkdir()
+    (tmp_path / "started" / "logwatch").touch()
+    out = tmp_path / "state"
+    code = LIMITED + STATE + (
+        "import json, time\nfrom logwatch import root_helper as rh\nrh._harden()\nrh.RESTART_DELAY_S = 0\n"
+        f"def execve(*args):\n    open({str(out)!r} + '.new', 'w').write(json.dumps([args[1], state()]))\n"
+        f"    os.rename({str(out)!r} + '.new', {str(out)!r})\n"
+        f"os.execve = execve\nassert rh.restart_service({str(tmp_path)!r})\n")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+    end = time.monotonic() + 10
+    while not out.exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    argv, got = json.loads(out.read_text())
+    assert argv == ["rc-service", "logwatch", "restart"]
+    assert CLEAN.items() <= got.items()
+    assert not [s for s in rh.signal.valid_signals() if ignores(got, s)]  # musl keeps one of its own, which no program can set
 
 
 def test_read_token_is_bounded(monkeypatch):
