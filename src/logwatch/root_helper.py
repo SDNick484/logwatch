@@ -46,7 +46,7 @@ from typing import Callable, Iterator
 
 from . import limits
 from .config import Config, ConfigError, parse_config
-from .unwatched import NewLog, NewService, find_unwatched
+from .unwatched import NewLog, NewService, find_unwatched, open_dir
 from .update import EditError, Plan, apply_plan, read_acl, write_acl
 
 VERBS = ("watch", "ignore")
@@ -83,35 +83,14 @@ class Refused(Exception):
 
 
 def _open_dir(path: str) -> int:
-    """A directory, opened one component at a time from / so that no part of the path may be a symlink."""
+    """A directory, opened so that no part of the path may be a symlink."""
     if not path.startswith("/") or os.path.normpath(path) != path or path.startswith("//"):
         raise Refused(f"{path} is not a plain absolute path")
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
-    for part in path.split("/"):
-        if not part:
-            continue
-        try:
-            deeper = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        except OSError as e:
-            link = e.errno in (errno.ELOOP, errno.ENOTDIR)
-            raise Refused(f"{path}: {'part of the path is a symbolic link' if link else e.strerror}") from e
-        finally:
-            os.close(fd)
-        fd = deeper
-    return fd
-
-
-def _open_list(path: str) -> int:
-    """The directory of a declared log, for find_unwatched, which passes over one that raises OSError. One
-    behind a link is passed over, so the answer is the same wherever that leads."""
     try:
-        dir_fd = _open_dir(os.path.normpath(path))  # an odd spelling is refused later, by _check_log
-    except Refused as e:
-        raise OSError(errno.ELOOP, str(e)) from e
-    try:
-        return os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
+        return open_dir(path)
+    except OSError as e:
+        link = e.errno == errno.ELOOP
+        raise Refused(f"{path}: {'part of the path is a symbolic link' if link else e.strerror}") from e
 
 
 def _read_at(dir_fd: int, name: str, what: str, limit: int) -> tuple[bytes, os.stat_result, bytes | None]:
@@ -193,8 +172,8 @@ def _only_ours(st: os.stat_result, owner: int, what: str) -> None:
 def check_config(config: str) -> str | None:
     """`logwatch check-config`, as the logwatch user and with the deployed code. None when it passes.
 
-    It guards against mistakes: a config that the running logwatch would not load. It is no check on a hostile
-    caller, who is the same user and can make it pass or fail. What a caller may change is decided before it.
+    It guards against mistakes: a config that the running logwatch would not load. What may be changed at all is
+    decided before it, by the checks in this module.
     """
     python = next((p for p in PYTHONS if os.path.exists(p)), None)
     if python is None:
@@ -202,7 +181,7 @@ def check_config(config: str) -> str | None:
     pw = pwd.getpwnam(USER)
     end = time.monotonic() + CHECK_S
     try:
-        with _alarm(CHECK_S):  # Popen waits for the exec, and by then the process is the logwatch user's to stop
+        with _alarm(CHECK_S):  # Popen waits for the exec, and has no timeout for that
             proc = subprocess.Popen(
                 [python, "-I", "-m", "logwatch", "check-config", config],
                 user=pw.pw_uid, group=pw.pw_gid, extra_groups=os.getgrouplist(USER, pw.pw_gid),
@@ -250,7 +229,7 @@ def _verdict(proc: subprocess.Popen, timeout: float) -> str | None:
             try:
                 proc.wait(timeout=REAP_WAIT_S)
             except subprocess.TimeoutExpired:
-                pass  # its user can keep it from being reaped; init takes it over when we exit
+                pass  # the answer is the same, and init takes it over when we exit
         proc.stdout.close()
     if code == 0:
         return None
@@ -315,7 +294,7 @@ class Host:
 
 def _pending(host: Host, config: Config, token: str) -> tuple[str, str]:
     """(kind, item) that logwatch's state holds for this token. Only a choice: see _find."""
-    unreadable = "the pending item is not readable"  # all it says: the caller decides what is at that path
+    unreadable = "the pending item is not readable"  # all it says, whatever is at that path
     try:
         dir_fd = _open_dir(config.state_dir.rstrip("/"))
         try:
@@ -442,7 +421,7 @@ def _running(host: Host, name: str) -> bool:
 
 def _find(host: Host, config: Config, kind: str, item: str) -> tuple[NewService | NewLog, int]:
     """The item as our own scan sees it now, checked, and how many of a service's logs were left out."""
-    found = find_unwatched(config, Path(host.run_dir), Path(host.initd_dir), _open_list)
+    found = find_unwatched(config, Path(host.run_dir), Path(host.initd_dir))
     if kind == "log":
         log = next((l for l in found.logs if l.path == item), None)
         if log is None:
@@ -633,7 +612,7 @@ def _locked(host: Host, verb: str, token: str, ledger_fd: int) -> dict:
 
 
 def _harden() -> str | None:
-    """Undo what a process inherits from a hostile caller through doas. Arguments and ids are checked in main.
+    """Set what a process would otherwise inherit through doas. Arguments and ids are checked in main.
 
     Returns the name of a resource limit that is too low to work with and cannot be raised.
     """

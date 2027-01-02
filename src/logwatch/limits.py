@@ -1,11 +1,12 @@
-"""Put back what logwatch-root inherits from its caller through doas and exec: timers and resource limits.
+"""What logwatch-root and the logwatch that it restarts run with: timers, resource limits, CPUs, and nice value.
 
-They belong to the process, not to its user, so they come along when it becomes root, and one that runs out
-ends it wherever it is. The launcher calls reset() before it imports anything else, so this module keeps to
-two modules of the standard library.
+These belong to a process, not to its user, and doas and exec keep them. The launcher calls reset() before it
+imports anything else, so this module keeps to three modules of the standard library. That leaves two as they
+are: the I/O priority, which has no call there, and the scheduling policy, whose call musl does not implement.
 """
 from __future__ import annotations
 
+import os
 import resource
 import signal
 
@@ -25,7 +26,12 @@ _LIMITS = (
     ("NOFILE", 1024, 4096, 1024),
     ("NPROC", _ALL, _ALL, 1024),
     ("SIGPENDING", _ALL, _ALL, 1024),
+    # It can work with any value of these.
     ("CORE", 0, 0, 0),
+    ("MEMLOCK", 8 * _MB, 8 * _MB, 0),
+    ("MSGQUEUE", 819200, 819200, 0),
+    ("RTPRIO", 0, 0, 0),
+    ("NICE", 0, 0, 0),
 )
 
 
@@ -34,11 +40,19 @@ def _covers(limit: int, needed: int) -> bool:
 
 
 def reset() -> str | None:
-    """Stop the timers and set the limits. Returns the name of a limit that is too low and cannot be raised."""
+    """Set them. Returns the name of a limit that is too low to work with and cannot be raised."""
     for sig in ENDING:
         signal.signal(sig, signal.SIG_IGN)
     for timer in (signal.ITIMER_REAL, signal.ITIMER_VIRTUAL, signal.ITIMER_PROF):
         signal.setitimer(timer, 0)
+    try:
+        os.sched_setaffinity(0, range(1024))  # all there are: the kernel drops the rest, and those outside its cpuset
+    except OSError:
+        pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 0)  # not allowed in an unprivileged container, if it is higher now
+    except OSError:
+        pass
     left = None
     for name, soft, hard, least in _LIMITS:
         which = getattr(resource, f"RLIMIT_{name}")

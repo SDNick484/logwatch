@@ -166,8 +166,9 @@ low notification; it is not repeated while the item stays unwatched.
 
 logwatch finds them without any extra rights: it reads the same OpenRC records as
 `suggest-config`, and lists `*.log` files in the directories of logs you already declared
-(app directories only, never `/var/log` itself). A symbolic link there is not listed: to watch what
-it leads to, declare that file's real path by hand.
+(app directories only, never `/var/log` itself). For an app that is already declared, a log behind a
+symbolic link is not listed, whether the file or a directory above it is the link. A log that you declared
+through a link is still read and watched. To hear about the others beside it, declare its real path.
 
 To add them (root):
 
@@ -242,12 +243,13 @@ What the helper does, as root, and what it refuses:
   checks (apart from being beside a declared log). Any others are counted in the answer and left for `update-sources.sh`.
 - It keeps `config.yaml.bak-<date>-<time>`, runs `check-config` as the logwatch user, and restarts logwatch.
   If the check fails, or does not finish in 30 seconds, the old config goes back, nothing is restarted, and the
-  answer says why. The check is there to catch mistakes. It runs as the logwatch user, so it is no protection
-  against a taken-over logwatch; the rules above are.
+  answer says why. The check runs as the logwatch user and is there to catch mistakes. What may be changed at all
+  is decided by the rules above.
 - The config and its backup keep their owner, mode, and access ACL.
-- It starts from its own resource limits, timers, and signal handling, not from those of the process that called it, and so does the
-  logwatch that it restarts. In an unprivileged container even root cannot raise a hard limit. If the
-  service was given a low one there (`rc_ulimit`), the answer names it and nothing is changed.
+- It sets its own timers, signal handling, resource limits, CPU affinity, and nice value (0), and the logwatch that
+  it restarts starts with those. The I/O priority and the scheduling policy stay as they were. In an unprivileged
+  container root can neither raise a hard limit nor lower a nice value, so one that is off in that direction stays.
+  If a hard limit that it needs is too low (from `rc_ulimit`, say), the answer names it and nothing is changed.
 - It never grants file access. If logwatch cannot read a new log, the answer says so; run
   `update-sources.sh` at a terminal, which offers the ACL.
 - **At most 5 changes in any 24 hours**, a failed check included. Past that the answer is to use the terminal. The

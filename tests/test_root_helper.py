@@ -643,7 +643,7 @@ def test_check_that_hangs_or_never_stops_talking_is_killed():
 
 
 class Held(subprocess.Popen):
-    """A process that is never reaped, as one that another process traces."""
+    """A process that wait() never reports as finished."""
 
     def wait(self, timeout=None):
         assert timeout is not None, "waits with no limit"
@@ -805,7 +805,7 @@ def test_harden_undoes_what_a_caller_leaves_behind():
     assert r.stdout == "ok", r.stderr
 
 
-LIMITED = (  # what a caller can leave behind: timers, signals, and limits
+LIMITED = (  # a process with other timers, signals, and limits than the helper sets
     "import os, resource, signal, sys\n"
     "for t in (signal.ITIMER_REAL, signal.ITIMER_VIRTUAL, signal.ITIMER_PROF): signal.setitimer(t, 1000)\n"
     "for s in (signal.SIGUSR1, signal.SIGCHLD): signal.signal(s, signal.SIG_IGN)\n"
@@ -855,6 +855,27 @@ def test_it_is_not_the_first_to_go_when_memory_runs_out():
             "low = get()\nput('900')\nlimits.reset()\nprint(get() == low)")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert r.stdout == "True\n", r.stderr
+
+
+def test_reset_also_covers_what_only_slows_it_down():
+    """Where the system does not let it, it goes on with what it has."""
+    code = ("import os, resource\nfrom logwatch import limits\n"
+            "was = os.sched_getaffinity(0)\nos.sched_setaffinity(0, {min(was)})\n"
+            "want = {'MEMLOCK': 8 * 1024 * 1024, 'MSGQUEUE': 819200, 'RTPRIO': 0, 'NICE': 0}\n"
+            "hard = {n: resource.getrlimit(getattr(resource, 'RLIMIT_' + n))[1] for n in want}\n"
+            "for n in want: resource.setrlimit(getattr(resource, 'RLIMIT_' + n), (0, hard[n]))\n"
+            "start = os.getpriority(os.PRIO_PROCESS, 0)\nos.nice(3)\n"
+            "try: os.setpriority(os.PRIO_PROCESS, 0, 0)\nexcept OSError: pass\n"
+            "low = os.getpriority(os.PRIO_PROCESS, 0)\nos.setpriority(os.PRIO_PROCESS, 0, max(low, start + 3))\n"
+            "left = limits.reset()\n"
+            "assert left is None, left\nassert os.sched_getaffinity(0) >= was\nassert os.getpriority(os.PRIO_PROCESS, 0) == low\n"
+            "for n, soft in want.items():\n"
+            "    got = resource.getrlimit(getattr(resource, 'RLIMIT_' + n))[0]\n"
+            "    assert got == soft or got == hard[n] < soft, (n, got)\n"
+            "for n in want: resource.setrlimit(getattr(resource, 'RLIMIT_' + n), (0, 0))\n"
+            "assert limits.reset() is None\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
 
 
 def test_a_limit_that_cannot_be_lifted_is_refused(monkeypatch, capsys):

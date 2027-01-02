@@ -97,6 +97,17 @@ def test_the_grant_names_the_open_file_and_not_the_path(lib, app, tmp_path):
     assert lib.grant(app)[1] == [f"{app}.1"]  # replaced just before: the file that was checked gets it
 
 
+def test_a_dry_run_prints_the_commands_and_runs_none(lib, app):
+    r = lib.sh('run() { echo "+ $*"; }; DRY_RUN=1; grant_read', app)
+    assert r.returncode == 0 and lib.calls.read_text() == ""
+    lines = r.stdout.splitlines()
+    assert lines[-1] == f"+ setfacl -m u:{USER}:r {app}"
+    assert all(line.startswith(f"+ setfacl -m u:{USER}:x /") for line in lines[:-1])
+    link = app.parent / "link.log"
+    link.symlink_to(app)
+    assert f"{link} is a symbolic link" in lib.sh("DRY_RUN=1; grant_read", link).stdout
+
+
 # -- what the callers go by ----------------------------------------------------------------
 
 
@@ -142,6 +153,14 @@ def test_the_probe_does_not_hold_the_terminal(lib):
     assert "has a terminal" in on_a_terminal(": </dev/tty && echo has a terminal").stdout
     r = on_a_terminal('run() { "$@"; }; . "$1"; log_state /dev/tty', lib.lib, env=lib.env)
     assert r.stdout.startswith("refused: it is not an ordinary file"), r.stdout
+
+
+def test_the_probe_has_no_terminal_open(lib, tmp_path):
+    text = lib.lib.read_text()
+    assert text.count("            attempt()\n") == 1
+    lib.lib.write_text(text.replace("attempt()\n", "os.write(9, repr([os.isatty(n) for n in (0, 1, 2)]).encode())\n"))
+    on_a_terminal('. "$1"; log_state / 9>"$2"', lib.lib, tmp_path / "report", env=lib.env)
+    assert (tmp_path / "report").read_text() == "[False, False, False]"
 
 
 @pytest.mark.parametrize("name,status", [("install.sh", 0), ("update-sources.sh", 3)])

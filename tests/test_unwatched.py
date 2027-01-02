@@ -56,16 +56,30 @@ def test_new_file_next_to_a_declared_log(tmp_path):
     assert u.logs == (NewLog("tracker", str(app / "access.log"), "combined"),)
 
 
-def test_a_link_next_to_a_declared_log_is_not_offered(tmp_path):
+def test_nothing_behind_a_link_is_offered(tmp_path):
     app, moved = tmp_path / "app", tmp_path / "moved"
     moved.mkdir()
-    (moved / "app.log").write_text("")
-    (moved / "access.log").write_text("")
+    for name in ("app.log", "access.log", "error.log"):
+        (moved / name).write_text("")
     (moved / "link.log").symlink_to(moved / "access.log")
-    app.symlink_to(moved)  # the directory itself may be one: the config declares it
-    run, initd = box(tmp_path, {})
-    u = find_unwatched(config(src("tracker", str(app / "app.log"))), run, initd)
-    assert u.logs == (NewLog("tracker", str(app / "access.log"), "combined"),)
+    app.symlink_to(moved)
+    for directory, offered in ((moved, ["access.log", "error.log"]), (app, [])):
+        (tmp_path / "box" / directory.name).mkdir(parents=True)
+        run, initd = box(tmp_path / "box" / directory.name, {"tracker": (["/bin/app", "--error-log", f"{directory}/error.log"], None)})
+        u = find_unwatched(config(src("tracker", str(directory / "app.log"))), run, initd)
+        assert [l.path for l in u.logs] == [str(directory / n) for n in offered] and u.services == ()
+    # what OpenRC names for a declared service: a link is left out, and a file that is not there yet is not
+    script = f'output_log="{moved}/link.log"\nerror_log="{tmp_path}/later/new.log"\n'
+    run, initd = box(tmp_path / "box", {"tracker": (["/bin/app"], script)})
+    u = find_unwatched(config(src("tracker")), run, initd)
+    assert [l.path for l in u.logs] == [f"{tmp_path}/later/new.log"]
+
+
+def test_a_new_service_is_offered_with_a_log_behind_a_link(tmp_path):
+    (tmp_path / "link.log").symlink_to(tmp_path / "x")
+    run, initd = box(tmp_path, {"web": (["/bin/web", "--log-file", f"{tmp_path}/link.log"], None)})
+    [found] = find_unwatched(config(), run, initd).services  # the service can be added, and the log at a terminal
+    assert found == NewService("web", (LogFile(f"{tmp_path}/link.log", "plain"),))
 
 
 def test_var_log_itself_and_own_logs_are_not_listed(tmp_path):

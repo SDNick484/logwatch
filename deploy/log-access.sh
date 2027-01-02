@@ -2,7 +2,7 @@
 # Shared by install.sh and update-sources.sh. Sourced, not run.
 # The caller defines run (prints, then runs a command) and note (prints a message).
 
-# log_access state|grant PATH: the work behind the two functions below, in Python because a shell
+# log_access state|plan|grant PATH: the work behind the two functions below, in Python because a shell
 # cannot open a path one component at a time. It runs as root, from root's own files only.
 log_access() {
 	python3 -IB - "$@" <<'EOF_PY'
@@ -72,27 +72,29 @@ def state(path):
     return "unreadable"
 
 
-def setfacl(entry, fd, path):
-    """On the open file, so that it cannot be another one by now."""
+def setfacl(entry, fd, path, dry_run):
+    """On the open file, which is the one that was checked."""
     print(f"+ setfacl -m u:{USER}:{entry} {path}", flush=True)
+    if dry_run:
+        return
     done = subprocess.run(["setfacl", "-m", f"u:{USER}:{entry}", f"/proc/self/fd/{fd}"], pass_fds=[fd])
     if done.returncode != 0:
         raise Refused(f"setfacl failed on {path}")
 
 
-def grant(path):
+def grant(path, dry_run):
     *directories, log = walk(path)
     for fd, at in directories:
         if not allowed(lambda: os.fchdir(fd)):
-            setfacl("x", fd, at)
-    setfacl("r", *log)
+            setfacl("x", fd, at, dry_run)
+    setfacl("r", *log, dry_run)
 
 
 if sys.argv[1] == "state":
     print(state(sys.argv[2]))
 else:
     try:
-        grant(sys.argv[2])
+        grant(sys.argv[2], dry_run=sys.argv[1] == "plan")
     except (Refused, OSError) as e:
         sys.exit(f"   refused: {getattr(e, 'strerror', None) or e}")
 EOF_PY
@@ -109,8 +111,11 @@ log_state() {
 }
 
 # Give logwatch read on one file: read on the file, traverse on each directory above it. Only on
-# what really is at that path. No symbolic link is followed, in any part of it.
+# what really is at that path. No symbolic link is followed, in any part of it. It prints each setfacl,
+# and with DRY_RUN=1 runs none.
 grant_read() {
 	command -v setfacl >/dev/null 2>&1 || run apk add --no-cache acl
-	run log_access grant "$1" 2>&1 || note "no access given to $1"
+	_how=grant
+	[ "${DRY_RUN:-0}" -eq 0 ] || _how=plan
+	log_access "$_how" "$1" 2>&1 || note "no access given to $1"
 }
